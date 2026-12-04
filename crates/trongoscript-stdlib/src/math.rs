@@ -307,4 +307,355 @@ inventory::submit! { Builtin::in_module(MODULE, "e",           0, 0, e_const) }
 inventory::submit! { Builtin::in_module(MODULE, "parse-int",   1, 1, parse_int) }
 inventory::submit! { Builtin::in_module(MODULE, "parse-float", 1, 1, parse_float) }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::f64::consts::{E, FRAC_PI_2, FRAC_PI_4, PI};
+
+    fn num(v: Value) -> f64 {
+        v.as_f64()
+            .unwrap_or_else(|| panic!("expected a number, got {v:?}"))
+    }
+
+    fn call1(f: fn(&[Value]) -> BuiltinResult, x: Value) -> f64 {
+        num(f(&[x]).unwrap())
+    }
+
+    fn assert_close(got: f64, want: f64) {
+        assert!((got - want).abs() < 1e-12, "got {got}, want {want}");
+    }
+
+    fn assert_failed(r: BuiltinResult, fname: &str) {
+        match r {
+            Err(BuiltinError::Failed { function, .. }) => assert_eq!(function, fname),
+            other => panic!("expected Failed from {fname}, got {other:?}"),
+        }
+    }
+
+    fn assert_type_error(r: BuiltinResult) {
+        assert!(
+            matches!(r, Err(BuiltinError::TypeError { .. })),
+            "expected TypeError, got {r:?}"
+        );
+    }
+
+    #[test]
+    fn sqrt_of_squares_is_exact_and_integral() {
+        assert_eq!(sqrt(&[json!(16)]).unwrap(), json!(4));
+        assert_eq!(sqrt(&[json!(0)]).unwrap(), json!(0));
+        assert_close(call1(sqrt, json!(2)), 2f64.sqrt());
+    }
+
+    #[test]
+    fn sqrt_rejects_negatives_and_non_numbers() {
+        assert_failed(sqrt(&[json!(-1)]), "sqrt");
+        assert_type_error(sqrt(&[json!("4")]));
+    }
+
+    #[test]
+    fn sqrt_of_negative_zero_is_zero() {
+        assert_eq!(num(sqrt(&[json!(-0.0)]).unwrap()), 0.0);
+    }
+
+    #[test]
+    fn cbrt_handles_negatives() {
+        assert_eq!(cbrt(&[json!(27)]).unwrap(), json!(3));
+        assert_eq!(cbrt(&[json!(-8)]).unwrap(), json!(-2));
+        assert_type_error(cbrt(&[json!(null)]));
+    }
+
+    #[test]
+    fn pow_basics() {
+        assert_eq!(pow(&[json!(2), json!(10)]).unwrap(), json!(1024));
+        assert_eq!(pow(&[json!(5), json!(0)]).unwrap(), json!(1));
+        assert_eq!(pow(&[json!(0), json!(0)]).unwrap(), json!(1));
+        assert_close(num(pow(&[json!(2), json!(-1)]).unwrap()), 0.5);
+        assert_close(num(pow(&[json!(9), json!(0.5)]).unwrap()), 3.0);
+        assert_eq!(pow(&[json!(-2), json!(3)]).unwrap(), json!(-8));
+    }
+
+    #[test]
+    fn pow_reports_overflow_with_its_sign() {
+        match pow(&[json!(10), json!(400)]) {
+            Err(BuiltinError::Failed { message, .. }) => {
+                assert!(message.contains("overflowed to infinity"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
+        match pow(&[json!(-10), json!(401)]) {
+            Err(BuiltinError::Failed { message, .. }) => {
+                assert!(message.contains("-infinity"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn pow_reports_undefined_results() {
+        assert_failed(pow(&[json!(0), json!(-1)]), "pow");
+        match pow(&[json!(-1), json!(0.5)]) {
+            Err(BuiltinError::Failed { message, .. }) => {
+                assert!(message.contains("undefined"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn pow_rejects_non_numbers_in_either_position() {
+        assert_type_error(pow(&[json!("2"), json!(2)]));
+        assert_type_error(pow(&[json!(2), json!([2])]));
+    }
+
+    #[test]
+    fn pow_underflow_is_zero_not_an_error() {
+        assert_eq!(pow(&[json!(10), json!(-400)]).unwrap(), json!(0));
+    }
+
+    #[test]
+    fn logarithms_of_their_bases_are_one() {
+        assert_eq!(ln(&[json!(E)]).unwrap(), json!(1));
+        assert_eq!(log10(&[json!(1000)]).unwrap(), json!(3));
+        assert_eq!(log2(&[json!(1024)]).unwrap(), json!(10));
+        assert_eq!(ln(&[json!(1)]).unwrap(), json!(0));
+        assert_close(call1(log10, json!(0.01)), -2.0);
+    }
+
+    #[test]
+    fn logarithms_reject_zero_and_negatives() {
+        for x in [json!(0), json!(-1), json!(-0.0)] {
+            assert_failed(ln(std::slice::from_ref(&x)), "log");
+            assert_failed(log10(std::slice::from_ref(&x)), "log10");
+            assert_failed(log2(&[x]), "log2");
+        }
+    }
+
+    #[test]
+    fn logarithms_reject_non_numbers_under_their_own_name() {
+        match ln(&[json!(true)]) {
+            Err(BuiltinError::TypeError { function, got, .. }) => {
+                assert_eq!(function, "log");
+                assert_eq!(got, "bool");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_type_error(log10(&[json!({})]));
+        assert_type_error(log2(&[json!("8")]));
+    }
+
+    #[test]
+    fn exp_and_its_overflow() {
+        assert_eq!(exp(&[json!(0)]).unwrap(), json!(1));
+        assert_close(call1(exp, json!(1)), E);
+        assert_failed(exp(&[json!(1000)]), "exp");
+        assert_eq!(exp(&[json!(-1000)]).unwrap(), json!(0));
+        assert_type_error(exp(&[json!(null)]));
+    }
+
+    #[test]
+    fn trig_at_known_angles() {
+        assert_eq!(sin(&[json!(0)]).unwrap(), json!(0));
+        assert_close(call1(sin, json!(FRAC_PI_2)), 1.0);
+        assert_eq!(cos(&[json!(0)]).unwrap(), json!(1));
+        assert_close(call1(cos, json!(PI)), -1.0);
+        assert_close(call1(tan, json!(FRAC_PI_4)), 1.0);
+        assert_type_error(sin(&[json!("0")]));
+        assert_type_error(cos(&[json!("0")]));
+        assert_type_error(tan(&[json!("0")]));
+    }
+
+    #[test]
+    fn inverse_trig_on_the_unit_interval() {
+        assert_close(call1(asin, json!(1)), FRAC_PI_2);
+        assert_close(call1(acos, json!(-1)), PI);
+        assert_eq!(acos(&[json!(1)]).unwrap(), json!(0));
+        assert_eq!(asin(&[json!(0)]).unwrap(), json!(0));
+        assert_close(call1(atan, json!(1)), FRAC_PI_4);
+    }
+
+    #[test]
+    fn asin_and_acos_reject_arguments_outside_the_unit_interval() {
+        for x in [1.0000001, -1.5, 2.0, 1e300] {
+            assert_failed(asin(&[json!(x)]), "asin");
+            assert_failed(acos(&[json!(x)]), "acos");
+        }
+        match asin(&[json!(2)]) {
+            Err(BuiltinError::Failed { message, .. }) => {
+                assert!(message.contains("[-1, 1]"), "{message}");
+                assert!(message.contains("got 2"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_type_error(asin(&[json!("0")]));
+        assert_type_error(acos(&[json!("0")]));
+        assert_type_error(atan(&[json!("0")]));
+    }
+
+    #[test]
+    fn atan2_takes_y_then_x() {
+        assert_close(num(atan2(&[json!(1), json!(0)]).unwrap()), FRAC_PI_2);
+        assert_close(num(atan2(&[json!(0), json!(-1)]).unwrap()), PI);
+        assert_close(
+            num(atan2(&[json!(-1), json!(-1)]).unwrap()),
+            -3.0 * FRAC_PI_4,
+        );
+        assert_eq!(atan2(&[json!(0), json!(0)]).unwrap(), json!(0));
+        assert_type_error(atan2(&[json!(1), json!("1")]));
+    }
+
+    #[test]
+    fn sign_returns_an_integer() {
+        assert_eq!(sign(&[json!(42)]).unwrap(), json!(1));
+        assert_eq!(sign(&[json!(-0.001)]).unwrap(), json!(-1));
+        assert_eq!(sign(&[json!(0)]).unwrap(), json!(0));
+        assert_eq!(sign(&[json!(-0.0)]).unwrap(), json!(0));
+        assert_type_error(sign(&[json!([])]));
+    }
+
+    #[test]
+    fn gcd_basics() {
+        assert_eq!(gcd(&[json!(12), json!(18)]).unwrap(), json!(6));
+        assert_eq!(gcd(&[json!(12), json!(18), json!(8)]).unwrap(), json!(2));
+        assert_eq!(gcd(&[json!(7)]).unwrap(), json!(7));
+        assert_eq!(gcd(&[json!(-7)]).unwrap(), json!(7));
+        assert_eq!(gcd(&[json!(-12), json!(-18)]).unwrap(), json!(6));
+        assert_eq!(gcd(&[json!(0), json!(5)]).unwrap(), json!(5));
+        assert_eq!(gcd(&[json!(0), json!(0)]).unwrap(), json!(0));
+        assert_eq!(gcd(&[json!(17), json!(13)]).unwrap(), json!(1));
+    }
+
+    #[test]
+    fn gcd_accepts_integral_floats() {
+        assert_eq!(gcd(&[json!(12.0), json!(18)]).unwrap(), json!(6));
+    }
+
+    #[test]
+    fn gcd_rejects_bad_input() {
+        assert!(matches!(gcd(&[]), Err(BuiltinError::ArgError { .. })));
+        match gcd(&[json!(1.5)]) {
+            Err(BuiltinError::TypeError { expected, got, .. }) => {
+                assert_eq!(expected, "integer");
+                assert_eq!(got, "non-integer number");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_type_error(gcd(&[json!(4), json!(2.5)]));
+        assert_type_error(gcd(&[json!(4), json!("2")]));
+    }
+
+    #[test]
+    #[ignore = "bug: gcd calls i64::abs on i64::MIN, which overflows (panics in debug builds)"]
+    fn gcd_of_i64_min_does_not_panic() {
+        let _ = gcd(&[json!(i64::MIN)]);
+        let _ = gcd(&[json!(i64::MIN), json!(i64::MIN)]);
+    }
+
+    #[test]
+    fn lcm_basics() {
+        assert_eq!(lcm(&[json!(4), json!(6)]).unwrap(), json!(12));
+        assert_eq!(lcm(&[json!(2), json!(3), json!(4)]).unwrap(), json!(12));
+        assert_eq!(lcm(&[json!(-4), json!(6)]).unwrap(), json!(12));
+        assert_eq!(lcm(&[json!(9)]).unwrap(), json!(9));
+        assert_eq!(lcm(&[json!(-9)]).unwrap(), json!(9));
+        assert_eq!(lcm(&[json!(0), json!(5)]).unwrap(), json!(0));
+        assert_eq!(lcm(&[json!(5), json!(0), json!(3)]).unwrap(), json!(0));
+    }
+
+    #[test]
+    fn lcm_reports_overflow() {
+        // Two primes whose product exceeds i64.
+        let p = 4_294_967_311i64;
+        let q = 4_294_967_357i64;
+        match lcm(&[json!(p), json!(q)]) {
+            Err(BuiltinError::Failed { message, .. }) => {
+                assert!(message.contains("overflows"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn lcm_rejects_bad_input() {
+        assert!(matches!(lcm(&[]), Err(BuiltinError::ArgError { .. })));
+        assert_type_error(lcm(&[json!(0.5)]));
+        assert_type_error(lcm(&[json!(2), json!(null)]));
+    }
+
+    #[test]
+    #[ignore = "bug: lcm calls i64::abs on i64::MIN, which overflows (panics in debug builds)"]
+    fn lcm_of_i64_min_does_not_panic() {
+        let _ = lcm(&[json!(i64::MIN)]);
+        let _ = lcm(&[json!(1), json!(i64::MIN)]);
+    }
+
+    #[test]
+    fn constants() {
+        assert_eq!(num(pi(&[]).unwrap()), PI);
+        assert_eq!(num(e_const(&[]).unwrap()), E);
+    }
+
+    #[test]
+    fn parse_int_trims_and_accepts_a_sign() {
+        assert_eq!(parse_int(&[json!("42")]).unwrap(), json!(42));
+        assert_eq!(parse_int(&[json!("  -17\n")]).unwrap(), json!(-17));
+        assert_eq!(parse_int(&[json!("+5")]).unwrap(), json!(5));
+        assert_eq!(
+            parse_int(&[json!("9223372036854775807")]).unwrap(),
+            json!(i64::MAX)
+        );
+    }
+
+    #[test]
+    fn parse_int_rejects_what_is_not_an_i64() {
+        for s in [
+            "",
+            "  ",
+            "1.5",
+            "1e3",
+            "0x10",
+            "12abc",
+            "9223372036854775808",
+        ] {
+            assert_failed(parse_int(&[json!(s)]), "parse-int");
+        }
+        assert_type_error(parse_int(&[json!(42)]));
+    }
+
+    #[test]
+    fn parse_float_accepts_the_usual_spellings() {
+        assert_eq!(parse_float(&[json!("1.5")]).unwrap(), json!(1.5));
+        assert_eq!(parse_float(&[json!(" -0.25 ")]).unwrap(), json!(-0.25));
+        assert_eq!(parse_float(&[json!("1e3")]).unwrap(), json!(1000));
+        assert_eq!(parse_float(&[json!("7")]).unwrap(), json!(7));
+        assert_eq!(parse_float(&[json!(".5")]).unwrap(), json!(0.5));
+    }
+
+    #[test]
+    fn parse_float_rejects_garbage() {
+        for s in ["", "abc", "1.2.3", "1,5"] {
+            assert_failed(parse_float(&[json!(s)]), "parse-float");
+        }
+        assert_type_error(parse_float(&[json!(1.5)]));
+    }
+
+    #[test]
+    #[ignore = "bug: parse-float accepts \"inf\" and \"NaN\" and returns null, the silent loss finite_or_undefined exists to prevent"]
+    fn parse_float_does_not_turn_non_finite_input_into_null() {
+        for s in ["inf", "-infinity", "NaN", "1e400"] {
+            assert!(parse_float(&[json!(s)]).is_err(), "{s} parsed");
+        }
+    }
+
+    #[test]
+    fn every_builtin_is_registered_in_the_math_module() {
+        assert_eq!(BUILTINS.len(), 21);
+        assert!(BUILTINS.iter().all(|b| b.module == Some("math")));
+        let mut names: Vec<_> = BUILTINS.iter().map(|b| b.name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), BUILTINS.len(), "duplicate builtin name");
+    }
+}
+
 // Copyright (c) 2026 Durable Programming, LLC.

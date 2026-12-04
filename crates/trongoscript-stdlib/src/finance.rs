@@ -200,4 +200,266 @@ inventory::submit! { Builtin::in_module_variadic(MODULE, "npv", npv) }
 inventory::submit! { Builtin::in_module(MODULE, "nper", 3, 5, nper) }
 inventory::submit! { Builtin::in_module(MODULE, "rate", 3, 6, rate) }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn n(v: f64) -> Value {
+        json!(v)
+    }
+
+    fn call(f: fn(&[Value]) -> BuiltinResult, args: &[f64]) -> f64 {
+        let args: Vec<Value> = args.iter().copied().map(n).collect();
+        match f(&args).unwrap() {
+            Value::Number(x) => x.as_f64().unwrap(),
+            other => panic!("expected a number, got {other:?}"),
+        }
+    }
+
+    fn assert_close(got: f64, want: f64) {
+        assert!(
+            (got - want).abs() < 1e-6 * want.abs().max(1.0),
+            "got {got}, want {want}"
+        );
+    }
+
+    #[test]
+    fn pmt_of_a_standard_mortgage() {
+        // 200k over 30 years at 5% a year, paid monthly.
+        assert_close(call(pmt, &[0.05 / 12.0, 360.0, 200_000.0]), -1073.643246);
+    }
+
+    #[test]
+    fn pmt_at_zero_rate_divides_evenly() {
+        assert_close(call(pmt, &[0.0, 10.0, 1000.0]), -100.0);
+        assert_close(call(pmt, &[0.0, 10.0, 1000.0, 500.0]), -150.0);
+    }
+
+    #[test]
+    fn pmt_in_advance_is_discounted_by_one_period() {
+        let arrears = call(pmt, &[0.01, 12.0, 1000.0]);
+        let advance = call(pmt, &[0.01, 12.0, 1000.0, 0.0, 1.0]);
+        assert_close(advance, arrears / 1.01);
+    }
+
+    #[test]
+    fn pmt_rejects_zero_periods() {
+        let err = pmt(&[n(0.05), n(0.0), n(1000.0)]).unwrap_err();
+        assert!(matches!(err, BuiltinError::ArgError { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn pmt_rejects_non_numbers_in_every_position() {
+        for i in 0..5 {
+            let mut args = vec![n(0.05), n(10.0), n(1000.0), n(0.0), n(0.0)];
+            args[i] = json!("x");
+            let err = pmt(&args).unwrap_err();
+            assert!(
+                matches!(err, BuiltinError::TypeError { .. }),
+                "arg {i}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fv_of_a_savings_plan() {
+        assert_close(call(fv, &[0.05, 10.0, -100.0]), 1257.789254);
+    }
+
+    #[test]
+    fn fv_at_zero_rate_is_a_plain_sum() {
+        assert_close(call(fv, &[0.0, 10.0, -100.0]), 1000.0);
+        assert_close(call(fv, &[0.0, 10.0, -100.0, -50.0]), 1050.0);
+    }
+
+    #[test]
+    fn fv_in_advance_earns_one_more_period() {
+        let arrears = call(fv, &[0.05, 10.0, -100.0]);
+        let advance = call(fv, &[0.05, 10.0, -100.0, 0.0, 1.0]);
+        assert_close(advance, arrears * 1.05);
+    }
+
+    #[test]
+    fn fv_of_a_lump_sum_compounds() {
+        assert_close(call(fv, &[0.1, 2.0, 0.0, -100.0]), 121.0);
+    }
+
+    #[test]
+    fn pv_of_an_annuity() {
+        assert_close(call(pv, &[0.05, 10.0, -100.0]), 772.173493);
+    }
+
+    #[test]
+    fn pv_at_zero_rate_is_a_plain_sum() {
+        assert_close(call(pv, &[0.0, 10.0, -100.0]), 1000.0);
+        assert_close(call(pv, &[0.0, 10.0, 0.0, -500.0]), 500.0);
+    }
+
+    #[test]
+    fn pv_inverts_pmt() {
+        for &(r, nper, principal, typ) in &[
+            (0.05 / 12.0, 360.0, 200_000.0, 0.0),
+            (0.01, 24.0, 5_000.0, 1.0),
+            (0.2, 3.0, 100.0, 0.0),
+        ] {
+            let p = call(pmt, &[r, nper, principal, 0.0, typ]);
+            assert_close(call(pv, &[r, nper, p, 0.0, typ]), principal);
+        }
+    }
+
+    #[test]
+    fn fv_and_pv_agree_on_a_lump_sum() {
+        let future = call(fv, &[0.07, 5.0, 0.0, -1000.0]);
+        assert_close(call(pv, &[0.07, 5.0, 0.0, future]), -1000.0);
+    }
+
+    #[test]
+    fn npv_discounts_from_period_one() {
+        assert_close(call(npv, &[0.1, 100.0, 100.0]), 100.0 / 1.1 + 100.0 / 1.21);
+    }
+
+    #[test]
+    fn npv_at_zero_rate_is_the_sum() {
+        assert_close(call(npv, &[0.0, -1000.0, 300.0, 400.0, 500.0]), 200.0);
+    }
+
+    #[test]
+    fn npv_needs_a_cashflow() {
+        assert!(matches!(
+            npv(&[]).unwrap_err(),
+            BuiltinError::ArgError { .. }
+        ));
+        assert!(matches!(
+            npv(&[n(0.1)]).unwrap_err(),
+            BuiltinError::ArgError { .. }
+        ));
+    }
+
+    #[test]
+    fn npv_rejects_non_numbers() {
+        let err = npv(&[n(0.1), n(100.0), json!(null)]).unwrap_err();
+        assert!(matches!(err, BuiltinError::TypeError { .. }), "{err:?}");
+        let err = npv(&[json!("r"), n(100.0)]).unwrap_err();
+        assert!(matches!(err, BuiltinError::TypeError { .. }), "{err:?}");
+    }
+
+    #[test]
+    #[ignore = "bug: nper requires num and den to have opposite signs and takes ln(num / -den); the spreadsheet formula is ln(num / den), so every ordinary loan errors"]
+    fn nper_of_a_loan() {
+        assert_close(call(nper, &[0.01, -100.0, 1000.0]), 10.588644);
+    }
+
+    #[test]
+    fn nper_at_zero_rate() {
+        assert_close(call(nper, &[0.0, -100.0, 1000.0]), 10.0);
+        assert_close(call(nper, &[0.0, -100.0, 1000.0, -500.0]), 5.0);
+    }
+
+    #[test]
+    #[ignore = "bug: same sign error as nper_of_a_loan"]
+    fn nper_inverts_pmt() {
+        let p = call(pmt, &[0.02, 18.0, 4_000.0, 0.0, 1.0]);
+        assert_close(call(nper, &[0.02, p, 4_000.0, 0.0, 1.0]), 18.0);
+    }
+
+    #[test]
+    fn nper_with_zero_rate_and_payment_is_undefined() {
+        let err = nper(&[n(0.0), n(0.0), n(1000.0)]).unwrap_err();
+        assert!(matches!(err, BuiltinError::ArgError { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn nper_fails_when_payment_only_covers_interest() {
+        // Interest is 10 a period, so a payment of 10 never touches principal.
+        let err = nper(&[n(0.01), n(-10.0), n(1000.0)]).unwrap_err();
+        assert!(matches!(err, BuiltinError::Failed { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn rate_recovers_the_rate_pmt_was_built_from() {
+        for &r in &[0.001, 0.01, 0.05] {
+            let p = call(pmt, &[r, 48.0, 10_000.0]);
+            assert_close(call(rate, &[48.0, p, 10_000.0]), r);
+        }
+    }
+
+    #[test]
+    fn rate_of_a_lump_sum_doubling() {
+        // (1 + r)^10 = 2
+        assert_close(
+            call(rate, &[10.0, 0.0, -100.0, 200.0]),
+            2f64.powf(0.1) - 1.0,
+        );
+    }
+
+    #[test]
+    fn rate_accepts_type_and_guess() {
+        let p = call(pmt, &[0.03, 20.0, 1_000.0, 0.0, 1.0]);
+        assert_close(call(rate, &[20.0, p, 1_000.0, 0.0, 1.0, 0.5]), 0.03);
+    }
+
+    #[test]
+    fn rate_needs_a_guess_near_a_high_rate() {
+        let p = call(pmt, &[0.15, 48.0, 10_000.0]);
+        assert_close(call(rate, &[48.0, p, 10_000.0, 0.0, 0.0, 0.2]), 0.15);
+    }
+
+    #[test]
+    #[ignore = "bug: from the default guess Newton lands on r = -1.95, a root with (1 + r) < 0, and rate returns it instead of failing"]
+    fn rate_does_not_return_a_rate_below_minus_one() {
+        let p = call(pmt, &[0.15, 48.0, 10_000.0]);
+        if let Ok(Value::Number(x)) = rate(&[n(48.0), n(p), n(10_000.0)]) {
+            assert!(x.as_f64().unwrap() > -1.0, "got {x}");
+        }
+    }
+
+    #[test]
+    #[ignore = "bug: the finite-difference derivative loses precision near r = 0, so a zero-rate loan never reaches the 1e-10 tolerance"]
+    fn rate_converges_to_zero_when_payments_exactly_repay() {
+        let got = call(rate, &[10.0, -100.0, 1000.0]);
+        assert!(got.abs() < 1e-6, "got {got}");
+    }
+
+    #[test]
+    fn rate_stalls_when_the_balance_does_not_depend_on_rate() {
+        // nper = 0 makes f(r) = pv + fv, a constant.
+        match rate(&[n(0.0), n(-100.0), n(1000.0)]).unwrap_err() {
+            BuiltinError::Failed { message, .. } => {
+                assert!(message.contains("stalled"), "{message}")
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rate_fails_when_there_is_no_solution() {
+        // Every cashflow is an inflow: no rate balances them.
+        let err = rate(&[n(10.0), n(100.0), n(1000.0)]).unwrap_err();
+        assert!(matches!(err, BuiltinError::Failed { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn rate_rejects_a_non_number_guess() {
+        let args = [n(10.0), n(-100.0), n(800.0), n(0.0), n(0.0), json!([])];
+        let err = rate(&args).unwrap_err();
+        assert!(matches!(err, BuiltinError::TypeError { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn integer_results_come_back_as_integers() {
+        assert_eq!(
+            pmt(&[json!(0), json!(10), json!(1000)]).unwrap(),
+            json!(-100)
+        );
+    }
+
+    #[test]
+    fn every_builtin_is_registered_in_the_finance_module() {
+        let names: Vec<_> = BUILTINS.iter().map(|b| b.name).collect();
+        assert_eq!(names, ["pmt", "fv", "pv", "npv", "nper", "rate"]);
+        assert!(BUILTINS.iter().all(|b| b.module == Some("finance")));
+    }
+}
+
 // Copyright (c) 2026 Durable Programming, LLC.
