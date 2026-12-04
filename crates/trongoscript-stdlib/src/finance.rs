@@ -136,8 +136,141 @@ fn nper(args: &[Value]) -> BuiltinResult {
     Ok(num_from_f64(result))
 }
 
+/// The cashflows `rate` solves for. A rate `r` balances them when
+/// `pv*(1+r)^n + pmt*(1+r*typ)*((1+r)^n - 1)/r + fv = 0`.
+struct Cashflows {
+    n: f64,
+    pmt: f64,
+    pv: f64,
+    fv: f64,
+    typ: f64,
+}
+
+impl Cashflows {
+    /// The three terms of the balance equation divided through by
+    /// `(1+r)^n`, i.e. measured at the start: `pv`, the payments'
+    /// annuity value, and the discounted `fv`. `exp_m1` keeps the annuity
+    /// factor accurate as `r` approaches 0. `None` outside `r > -1`.
+    fn present_terms(&self, r: f64) -> Option<[f64; 3]> {
+        if r.is_nan() || r <= -1.0 {
+            return None;
+        }
+        if r == 0.0 {
+            return Some([self.pv, self.pmt * self.n, self.fv]);
+        }
+        let log_growth = r.ln_1p() * self.n;
+        let annuity = -(-log_growth).exp_m1() / r;
+        Some([
+            self.pv,
+            self.pmt * (1.0 + r * self.typ) * annuity,
+            self.fv * (-log_growth).exp(),
+        ])
+    }
+
+    /// The balance measured at the start. Monotone in `r` for an ordinary
+    /// loan, where `pv` has the opposite sign to `pmt` and `fv`.
+    fn present(&self, r: f64) -> f64 {
+        self.present_terms(r).map_or(f64::NAN, |t| t.iter().sum())
+    }
+
+    /// The balance measured at the end. Monotone in `r` for a savings
+    /// plan, where `fv` has the opposite sign to `pv` and `pmt`.
+    fn future(&self, r: f64) -> f64 {
+        if r.is_nan() || r <= -1.0 {
+            return f64::NAN;
+        }
+        if r == 0.0 {
+            return self.pv + self.pmt * self.n + self.fv;
+        }
+        let growth_m1 = (r.ln_1p() * self.n).exp_m1();
+        self.pv * (growth_m1 + 1.0) + self.pmt * (1.0 + r * self.typ) * growth_m1 / r + self.fv
+    }
+
+    /// Whether `r` balances the cashflows to within rounding of the
+    /// largest term. Both forms are judged here, in present terms: the
+    /// future form shrinks every term by `(1+r)^n` at negative rates, so
+    /// an absolute test there would accept points that are not roots.
+    fn balances_at(&self, r: f64) -> bool {
+        self.present_terms(r).is_some_and(|t| {
+            let largest = t.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+            t.iter().sum::<f64>().abs() <= 1e-10 * largest
+        })
+    }
+}
+
+const RATE_ITERATIONS: usize = 64;
+
+/// Safeguarded Newton's method on one form of the balance equation.
+///
+/// Until a sign change has been seen, plain Newton steps are taken,
+/// pulled back from `r <= -1` and from points where the form overflows.
+/// Once a bracket exists, a Newton step is taken only if it stays inside
+/// the bracket and is at most half the step before it; otherwise the
+/// bracket is bisected. That bounds the work even where the form is steep
+/// and Newton would crawl.
+fn solve_rate(c: &Cashflows, form: fn(&Cashflows, f64) -> f64, guess: f64) -> Option<f64> {
+    let g = |r: f64| form(c, r);
+    let mut x = guess;
+    let mut y = g(x);
+    if !y.is_finite() {
+        return None;
+    }
+    let (mut below, mut above) = (None::<f64>, None::<f64>);
+    let mut last_step = None::<f64>;
+    for _ in 0..RATE_ITERATIONS {
+        if c.balances_at(x) {
+            return Some(x);
+        }
+        if y < 0.0 {
+            below = Some(x);
+        } else {
+            above = Some(x);
+        }
+        let h = 1e-6 * x.abs().max(1.0);
+        let slope = (g(x + h) - g(x - h)) / (2.0 * h);
+        let newton = Some(x - y / slope).filter(|r| r.is_finite());
+        let mut next = match (below, above) {
+            (Some(lo), Some(hi)) => {
+                let (a, b) = (lo.min(hi), lo.max(hi));
+                if b - a <= 1e-15 * x.abs().max(1.0) {
+                    // The sign change is between adjacent floats.
+                    return Some(x);
+                }
+                let limit = last_step.unwrap_or(b - a);
+                let next = match newton {
+                    Some(r) if a < r && r < b && (r - x).abs() <= 0.5 * limit => r,
+                    _ => (a + b) / 2.0,
+                };
+                last_step = Some((next - x).abs());
+                next
+            }
+            _ => match newton? {
+                r if r <= -1.0 => (x - 1.0) / 2.0,
+                r => r,
+            },
+        };
+        let mut next_y = g(next);
+        while !next_y.is_finite() {
+            next = (x + next) / 2.0;
+            if (next - x).abs() < 1e-15 {
+                return None;
+            }
+            next_y = g(next);
+        }
+        x = next;
+        y = next_y;
+    }
+    None
+}
+
 /// RATE(nper, pmt, pv [, fv [, type [, guess]]]) — periodic interest rate.
-/// Solved iteratively (Newton's method) up to 1e-10 over 64 iterations.
+///
+/// Solved by safeguarded Newton iteration from `guess` (default 0.1),
+/// first on the balance measured at the start, then at the end if that
+/// fails; each suits a different cashflow shape. Only a rate above -1
+/// that balances the cashflows is returned. Cashflows that change sign
+/// more than once can have several such rates; as in spreadsheets, the
+/// one found depends on `guess`.
 fn rate(args: &[Value]) -> BuiltinResult {
     let n = expect_number("rate", &args[0])?;
     let pmt = expect_number("rate", &args[1])?;
@@ -145,41 +278,33 @@ fn rate(args: &[Value]) -> BuiltinResult {
     let fv = opt_arg(args, 3, 0.0, "rate")?;
     let typ = opt_arg(args, 4, 0.0, "rate")?;
     let guess = opt_arg(args, 5, 0.1, "rate")?;
-
-    fn f(r: f64, n: f64, pmt: f64, pv: f64, fv: f64, typ: f64) -> f64 {
-        if r.abs() < 1e-15 {
-            pv + pmt * n + fv
-        } else {
-            let factor = (1.0 + r).powf(n);
-            pv * factor + pmt * (1.0 + r * typ) * (factor - 1.0) / r + fv
-        }
+    if n == 0.0 {
+        return Err(BuiltinError::ArgError {
+            function: "rate".into(),
+            message: "nper must be non-zero".into(),
+        });
     }
-
-    let mut x = guess;
-    for _ in 0..64 {
-        let y = f(x, n, pmt, pv, fv, typ);
-        if y.abs() < 1e-10 {
-            return Ok(num_from_f64(x));
-        }
-        let eps = 1e-7;
-        let dy = (f(x + eps, n, pmt, pv, fv, typ) - y) / eps;
-        if dy.abs() < 1e-15 {
-            return Err(BuiltinError::Failed {
-                function: "rate".into(),
-                message: "Newton iteration stalled (derivative ~= 0)".into(),
-            });
-        }
-        x -= y / dy;
-        if !x.is_finite() {
-            return Err(BuiltinError::Failed {
-                function: "rate".into(),
-                message: "iteration diverged".into(),
-            });
+    if guess.is_nan() || guess <= -1.0 {
+        return Err(BuiltinError::ArgError {
+            function: "rate".into(),
+            message: "guess must be greater than -1".into(),
+        });
+    }
+    let c = Cashflows {
+        n,
+        pmt,
+        pv,
+        fv,
+        typ,
+    };
+    for form in [Cashflows::present, Cashflows::future] {
+        if let Some(r) = solve_rate(&c, form, guess) {
+            return Ok(num_from_f64(r));
         }
     }
     Err(BuiltinError::Failed {
         function: "rate".into(),
-        message: "did not converge in 64 iterations".into(),
+        message: format!("no rate found from guess {guess}; try a guess nearer the answer"),
     })
 }
 
@@ -448,35 +573,92 @@ mod tests {
     }
 
     #[test]
-    fn rate_needs_a_guess_near_a_high_rate() {
+    fn rate_finds_a_high_rate_from_a_nearby_guess() {
         let p = call(pmt, &[0.15, 48.0, 10_000.0]);
         assert_close(call(rate, &[48.0, p, 10_000.0, 0.0, 0.0, 0.2]), 0.15);
     }
 
     #[test]
-    #[ignore = "bug: from the default guess Newton lands on r = -1.95, a root with (1 + r) < 0, and rate returns it instead of failing"]
-    fn rate_does_not_return_a_rate_below_minus_one() {
+    fn rate_finds_a_high_rate_from_the_default_guess() {
+        // Newton on the end-of-term balance used to run left from 0.1 and
+        // return r = -1.95, where (1 + r) is negative.
         let p = call(pmt, &[0.15, 48.0, 10_000.0]);
-        if let Ok(Value::Number(x)) = rate(&[n(48.0), n(p), n(10_000.0)]) {
-            assert!(x.as_f64().unwrap() > -1.0, "got {x}");
+        assert_close(call(rate, &[48.0, p, 10_000.0]), 0.15);
+    }
+
+    #[test]
+    fn rate_converges_to_zero_when_payments_exactly_repay() {
+        let got = call(rate, &[10.0, -100.0, 1000.0]);
+        assert!(got.abs() < 1e-9, "got {got}");
+    }
+
+    #[test]
+    fn rate_recovers_loan_rates_across_terms_and_types() {
+        for &r in &[-0.02, 0.001, 0.01, 0.05, 0.15, 0.5, 1.0] {
+            for &periods in &[1.0, 12.0, 48.0, 360.0] {
+                for &typ in &[0.0, 1.0] {
+                    for &future in &[0.0, -2_000.0] {
+                        if periods == 1.0 && typ == 1.0 && future == 0.0 {
+                            // pv + pmt = 0 at every rate.
+                            continue;
+                        }
+                        let p = call(pmt, &[r, periods, 10_000.0, future, typ]);
+                        let got = call(rate, &[periods, p, 10_000.0, future, typ]);
+                        assert!(
+                            (got - r).abs() < 1e-6,
+                            "r={r} n={periods} type={typ} fv={future}: got {got}"
+                        );
+                    }
+                }
+            }
         }
     }
 
     #[test]
-    #[ignore = "bug: the finite-difference derivative loses precision near r = 0, so a zero-rate loan never reaches the 1e-10 tolerance"]
-    fn rate_converges_to_zero_when_payments_exactly_repay() {
-        let got = call(rate, &[10.0, -100.0, 1000.0]);
-        assert!(got.abs() < 1e-6, "got {got}");
+    fn rate_recovers_savings_plan_rates() {
+        // Deposit 1000 now and 100 a period; what rate yields the balance?
+        for &r in &[0.001, 0.04, 0.2] {
+            for &periods in &[5.0, 15.0, 120.0] {
+                let balance = call(fv, &[r, periods, -100.0, -1_000.0]);
+                let got = call(rate, &[periods, -100.0, -1_000.0, balance]);
+                assert!((got - r).abs() < 1e-6, "r={r} n={periods}: got {got}");
+            }
+        }
     }
 
     #[test]
-    fn rate_stalls_when_the_balance_does_not_depend_on_rate() {
-        // nper = 0 makes f(r) = pv + fv, a constant.
-        match rate(&[n(0.0), n(-100.0), n(1000.0)]).unwrap_err() {
-            BuiltinError::Failed { message, .. } => {
-                assert!(message.contains("stalled"), "{message}")
+    fn rate_of_a_perpetuity() {
+        // Over effectively infinite periods, 100 a period on 1000 is 10%.
+        assert_close(call(rate, &[1e308, -100.0, 1000.0]), 0.1);
+    }
+
+    #[test]
+    fn rate_rejects_zero_periods() {
+        // nper = 0 leaves pv + fv, which no rate can change.
+        let err = rate(&[n(0.0), n(-100.0), n(1000.0)]).unwrap_err();
+        assert!(matches!(err, BuiltinError::ArgError { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn rate_rejects_a_guess_at_or_below_minus_one() {
+        for guess in [-1.0, -5.0] {
+            let args = [n(12.0), n(-100.0), n(1000.0), n(0.0), n(0.0), n(guess)];
+            let err = rate(&args).unwrap_err();
+            assert!(matches!(err, BuiltinError::ArgError { .. }), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn rate_never_returns_a_rate_at_or_below_minus_one() {
+        for args in [
+            [12.0, -100.0, 1000.0, 0.0, 0.0, 1e308],
+            [374.0, -7e-25, 118_055.0, 0.0, 0.0, 0.1],
+            [82.0, 112_876.0, 435_159.0, -419_795.0, 0.0, 0.1],
+        ] {
+            let args: Vec<Value> = args.iter().map(|&x| n(x)).collect();
+            if let Ok(Value::Number(x)) = rate(&args) {
+                assert!(x.as_f64().unwrap() > -1.0, "{args:?} gave {x}");
             }
-            other => panic!("unexpected {other:?}"),
         }
     }
 
