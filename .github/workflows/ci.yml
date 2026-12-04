@@ -65,13 +65,15 @@ jobs:
   # The Ruby gem is excluded from the Cargo workspace, so it needs its own
   # job. Building from the checkout uses integrations/ruby/.cargo/config.toml,
   # which points the extension at the in-repo host crate.
+  #
+  # Linux only: macOS runners often sit in the queue until GitHub cancels
+  # the job, and the Rust tests already cover macOS.
   ruby:
-    name: Ruby ${{ matrix.ruby }} (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: Ruby ${{ matrix.ruby }}
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
         # 3.1 and 3.2 are past end of life; 3.1 also lacks rb_hash_new_capa.
         ruby: ["3.3", "3.4", "4.0"]
     defaults:
