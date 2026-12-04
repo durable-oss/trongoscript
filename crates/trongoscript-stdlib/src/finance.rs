@@ -112,16 +112,26 @@ fn nper(args: &[Value]) -> BuiltinResult {
         }
         -(pv + fv) / pmt
     } else {
+        if r <= -1.0 {
+            return Err(BuiltinError::ArgError {
+                function: "nper".into(),
+                message: "rate must be greater than -1".into(),
+            });
+        }
+        // Solving pv*(1+r)^n + adj*((1+r)^n - 1) + fv = 0 for n gives
+        // (1+r)^n = (adj - fv) / (pv + adj). As in spreadsheets, a ratio
+        // below 1 yields a negative period count.
         let adj = pmt * (1.0 + r * typ) / r;
         let num = adj - fv;
         let den = pv + adj;
-        if num.signum() != -den.signum() || den == 0.0 {
+        let ratio = num / den;
+        if den == 0.0 || ratio.is_nan() || ratio <= 0.0 {
             return Err(BuiltinError::Failed {
                 function: "nper".into(),
-                message: "no solution: payment direction does not amortize balance".into(),
+                message: "no solution: payment never reaches the target balance".into(),
             });
         }
-        (num / -den).ln() / (1.0 + r).ln()
+        ratio.ln() / r.ln_1p()
     };
     Ok(num_from_f64(result))
 }
@@ -345,7 +355,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "bug: nper requires num and den to have opposite signs and takes ln(num / -den); the spreadsheet formula is ln(num / den), so every ordinary loan errors"]
     fn nper_of_a_loan() {
         assert_close(call(nper, &[0.01, -100.0, 1000.0]), 10.588644);
     }
@@ -357,10 +366,49 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "bug: same sign error as nper_of_a_loan"]
     fn nper_inverts_pmt() {
         let p = call(pmt, &[0.02, 18.0, 4_000.0, 0.0, 1.0]);
         assert_close(call(nper, &[0.02, p, 4_000.0, 0.0, 1.0]), 18.0);
+    }
+
+    #[test]
+    fn nper_reaches_a_savings_target() {
+        // Depositing 100 a period at 5% to reach 1000.
+        assert_close(call(nper, &[0.05, -100.0, 0.0, 1000.0]), 8.310386);
+    }
+
+    #[test]
+    fn nper_is_negative_when_payments_grow_the_balance() {
+        // Matches spreadsheet NPER(0.05, 100, 1000).
+        assert_close(call(nper, &[0.05, 100.0, 1000.0]), -8.310386);
+    }
+
+    #[test]
+    fn nper_inverts_pmt_across_rates_and_types() {
+        for &(r, periods, principal, fv, typ) in &[
+            (0.005, 360.0, 250_000.0, 0.0, 0.0),
+            (0.08, 7.0, 10_000.0, -2_000.0, 1.0),
+            (-0.01, 24.0, 5_000.0, 0.0, 0.0),
+            (1e-9, 12.0, 1_200.0, 0.0, 0.0),
+        ] {
+            let p = call(pmt, &[r, periods, principal, fv, typ]);
+            assert_close(call(nper, &[r, p, principal, fv, typ]), periods);
+        }
+    }
+
+    #[test]
+    fn nper_rejects_rate_at_or_below_minus_one() {
+        for r in [-1.0, -2.0] {
+            let err = nper(&[n(r), n(-100.0), n(1000.0)]).unwrap_err();
+            assert!(matches!(err, BuiltinError::ArgError { .. }), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn nper_fails_when_target_is_unreachable() {
+        // Paying out 100 a period while also owing 1000 can never reach zero.
+        let err = nper(&[n(0.05), n(100.0), n(-1000.0), n(5000.0)]).unwrap_err();
+        assert!(matches!(err, BuiltinError::Failed { .. }), "{err:?}");
     }
 
     #[test]
