@@ -200,6 +200,127 @@ mod tests {
         let t = parse_template("a<%# ignored %>b").unwrap();
         assert_eq!(t.chunks, vec![TemplateChunk::Text("ab".into())]);
     }
+
+    fn syntax_error(src: &str) -> (usize, String) {
+        match parse_template(src).unwrap_err() {
+            ParseError::Syntax { offset, message } => (offset, message),
+            other => panic!("expected Syntax error, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn empty_template_has_no_chunks() {
+        assert_eq!(parse_template("").unwrap().chunks, vec![]);
+    }
+
+    #[test]
+    fn unterminated_comment_reports_offset_after_marker() {
+        let (offset, message) = syntax_error("abc<%# never closed");
+        assert_eq!(message, "unterminated <%# comment");
+        assert_eq!(offset, 6);
+    }
+
+    #[test]
+    fn unterminated_expr_tag_reports_offset_after_opener() {
+        let (offset, message) = syntax_error("ab<%= x");
+        assert_eq!(message, "unterminated <% block");
+        assert_eq!(offset, 5);
+    }
+
+    #[test]
+    fn unterminated_silent_tag_is_an_error() {
+        let (_, message) = syntax_error("<% (def x 1)");
+        assert_eq!(message, "unterminated <% block");
+    }
+
+    #[test]
+    fn comment_does_not_split_text() {
+        // Text either side of a comment stays one chunk.
+        let t = parse_template("x<%#c%>y<%= z %>").unwrap();
+        assert_eq!(t.chunks[0], TemplateChunk::Text("xy".into()));
+        assert_eq!(t.chunks.len(), 2);
+    }
+
+    #[test]
+    fn escaped_close_inside_tag_body() {
+        // `%%>` inside a tag is a literal `%>`, not the tag's end.
+        let t = parse_template(r#"<%= "a%%>b" %>"#).unwrap();
+        assert_eq!(t.chunks, vec![TemplateChunk::Expr(Expr::String("a%>b".into()))]);
+    }
+
+    #[test]
+    fn escaped_open_followed_by_real_tag() {
+        let t = parse_template("<%% x <%= y %>").unwrap();
+        assert_eq!(t.chunks[0], TemplateChunk::Text("<% x ".into()));
+        assert_eq!(t.chunks[1], TemplateChunk::Expr(Expr::Symbol("y".into())));
+    }
+
+    #[test]
+    fn silent_tag_swallows_crlf() {
+        let t = parse_template("<% (def x 1) %>\r\nafter").unwrap();
+        assert_eq!(t.chunks[1], TemplateChunk::Text("after".into()));
+    }
+
+    #[test]
+    fn silent_tag_swallows_only_one_newline() {
+        let t = parse_template("<% (def x 1) %>\n\nafter").unwrap();
+        assert_eq!(t.chunks[1], TemplateChunk::Text("\nafter".into()));
+    }
+
+    #[test]
+    fn expr_tag_keeps_following_newline() {
+        let t = parse_template("<%= x %>\nafter").unwrap();
+        assert_eq!(t.chunks[1], TemplateChunk::Text("\nafter".into()));
+    }
+
+    #[test]
+    fn silent_tag_holds_several_forms() {
+        let t = parse_template("<% (def a 1) (def b 2)\n(def c 3) %>").unwrap();
+        match &t.chunks[0] {
+            TemplateChunk::Silent(forms) => assert_eq!(forms.len(), 3),
+            other => panic!("expected silent tag, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn empty_silent_tag_is_an_error() {
+        let (_, message) = syntax_error("<%   %>");
+        assert!(!message.is_empty());
+    }
+
+    #[test]
+    fn silent_tag_with_unparseable_trailer_is_an_error() {
+        let (_, message) = syntax_error("<% (def a 1) ) %>");
+        assert!(message.contains("trailing input in tag"), "{}", message);
+    }
+
+    #[test]
+    fn expr_tag_with_bad_expression_is_an_error() {
+        assert!(parse_template("<%= (+ 1 %>").is_err());
+    }
+
+    #[test]
+    fn adjacent_tags_produce_no_empty_text() {
+        let t = parse_template("<%= a %><%= b %>").unwrap();
+        assert_eq!(t.chunks.len(), 2);
+        assert!(t.chunks.iter().all(|c| matches!(c, TemplateChunk::Expr(_))));
+    }
+
+    #[test]
+    fn multibyte_text_around_tags() {
+        let t = parse_template("héllo <%= n %> wörld").unwrap();
+        assert_eq!(t.chunks[0], TemplateChunk::Text("héllo ".into()));
+        assert_eq!(t.chunks[2], TemplateChunk::Text(" wörld".into()));
+    }
+
+    #[test]
+    fn find_close_skips_escaped_close() {
+        assert_eq!(find_close(" a %> b"), Some(3));
+        assert_eq!(find_close(" a %%> b %>"), Some(9));
+        assert_eq!(find_close("no close"), None);
+        assert_eq!(find_close(""), None);
+        assert_eq!(find_close("%>"), Some(0));
+    }
 }
 
 // Copyright (c) 2026 Durable Programming, LLC.

@@ -56,4 +56,71 @@ pub fn is_function(v: &Value) -> bool {
 // `trongoscript-stdlib`, the single source of truth shared by all builtins.
 pub use trongoscript_stdlib::num_from_f64;
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+    use serde_json::json;
+
+    #[test]
+    fn display_string_of_scalars() {
+        assert_eq!(to_display_string(&Value::Null), "");
+        assert_eq!(to_display_string(&json!(true)), "true");
+        assert_eq!(to_display_string(&json!(false)), "false");
+        assert_eq!(to_display_string(&json!(42)), "42");
+        assert_eq!(to_display_string(&json!(-1.5)), "-1.5");
+        assert_eq!(to_display_string(&json!("plain")), "plain");
+    }
+
+    #[test]
+    fn display_string_does_not_quote_strings() {
+        assert_eq!(to_display_string(&json!("a \"q\"")), "a \"q\"");
+    }
+
+    #[test]
+    fn display_string_of_collections_is_compact_json() {
+        assert_eq!(to_display_string(&json!([1, "a", null])), r#"[1,"a",null]"#);
+        assert_eq!(to_display_string(&json!({"k": [true]})), r#"{"k":[true]}"#);
+    }
+
+    #[test]
+    fn truthiness() {
+        assert!(!is_truthy(&Value::Null));
+        assert!(!is_truthy(&json!(false)));
+        for v in [json!(true), json!(0), json!(""), json!([]), json!({})] {
+            assert!(is_truthy(&v), "{:?} should be truthy", v);
+        }
+    }
+
+    #[test]
+    fn fn_value_round_trips_its_handle() {
+        for h in [0usize, 1, 7, 1_000_000] {
+            let v = make_fn_value(h);
+            assert_eq!(fn_handle(&v), Some(h));
+            assert!(is_function(&v));
+        }
+    }
+
+    #[test]
+    fn objects_with_extra_keys_are_not_functions() {
+        let v = json!({FN_TAG: 1, "other": 2});
+        assert_eq!(fn_handle(&v), None);
+        assert!(!is_function(&v));
+    }
+
+    #[test]
+    fn tag_with_a_non_integer_handle_is_not_a_function() {
+        assert_eq!(fn_handle(&json!({FN_TAG: "1"})), None);
+        assert_eq!(fn_handle(&json!({FN_TAG: -1})), None);
+        assert_eq!(fn_handle(&json!({FN_TAG: 1.5})), None);
+    }
+
+    #[test]
+    fn non_objects_are_not_functions() {
+        for v in [json!(null), json!(3), json!("f"), json!([FN_TAG]), json!({})] {
+            assert!(!is_function(&v), "{:?}", v);
+        }
+    }
+}
+
 // Copyright (c) 2026 Durable Programming, LLC.
