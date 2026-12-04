@@ -175,4 +175,302 @@ inventory::submit! { Builtin::new("ends-with?",    2, 2, ends_with) }
 inventory::submit! { Builtin::new("contains-str?", 2, 2, contains_str) }
 inventory::submit! { Builtin::new("substr",        2, 3, substr) }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ok(f: fn(&[Value]) -> BuiltinResult, args: &[Value]) -> Value {
+        f(args).unwrap()
+    }
+
+    /// Calls `f`, expects a type error, and returns `(function, got)`.
+    fn type_err(f: fn(&[Value]) -> BuiltinResult, args: &[Value]) -> (String, String) {
+        match f(args) {
+            Err(BuiltinError::TypeError { function, got, .. }) => (function, got),
+            other => panic!("expected a type error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn upcase_and_downcase_handle_unicode() {
+        assert_eq!(ok(upcase, &[json!("héllo")]), json!("HÉLLO"));
+        assert_eq!(ok(downcase, &[json!("ÀBC")]), json!("àbc"));
+        // German sharp s has no single-char uppercase form.
+        assert_eq!(ok(upcase, &[json!("straße")]), json!("STRASSE"));
+        assert_eq!(ok(upcase, &[json!("")]), json!(""));
+        assert_eq!(ok(downcase, &[json!("")]), json!(""));
+    }
+
+    #[test]
+    fn case_functions_reject_non_strings() {
+        assert_eq!(
+            type_err(upcase, &[json!(1)]),
+            ("upcase".into(), "number".into())
+        );
+        assert_eq!(
+            type_err(downcase, &[json!(null)]),
+            ("downcase".into(), "null".into())
+        );
+        assert_eq!(
+            type_err(capitalize, &[json!([])]),
+            ("capitalize".into(), "list".into())
+        );
+        assert_eq!(type_err(trim, &[json!({})]), ("trim".into(), "map".into()));
+    }
+
+    #[test]
+    fn capitalize_uppercases_first_and_lowercases_rest() {
+        assert_eq!(
+            ok(capitalize, &[json!("hELLO wORLD")]),
+            json!("Hello world")
+        );
+        assert_eq!(ok(capitalize, &[json!("")]), json!(""));
+        assert_eq!(ok(capitalize, &[json!("é")]), json!("É"));
+        assert_eq!(ok(capitalize, &[json!("1ABC")]), json!("1abc"));
+        // A first char whose uppercase form is two chars expands.
+        assert_eq!(ok(capitalize, &[json!("ßA")]), json!("SSa"));
+    }
+
+    #[test]
+    fn trim_strips_unicode_whitespace_at_both_ends() {
+        assert_eq!(ok(trim, &[json!("  a b \t\n")]), json!("a b"));
+        assert_eq!(ok(trim, &[json!("\u{3000}x\u{00a0}")]), json!("x"));
+        assert_eq!(ok(trim, &[json!("   ")]), json!(""));
+    }
+
+    #[test]
+    fn split_on_separator() {
+        assert_eq!(
+            ok(split, &[json!("a,b,,c"), json!(",")]),
+            json!(["a", "b", "", "c"])
+        );
+        assert_eq!(ok(split, &[json!("abc"), json!("::")]), json!(["abc"]));
+        assert_eq!(ok(split, &[json!(""), json!(",")]), json!([""]));
+        assert_eq!(
+            ok(split, &[json!("a→b→c"), json!("→")]),
+            json!(["a", "b", "c"])
+        );
+    }
+
+    #[test]
+    fn split_on_empty_separator_yields_chars_with_empty_ends() {
+        // `str::split("")` matches at every char boundary, both ends included.
+        assert_eq!(
+            ok(split, &[json!("ab"), json!("")]),
+            json!(["", "a", "b", ""])
+        );
+    }
+
+    #[test]
+    fn split_rejects_non_strings() {
+        assert_eq!(type_err(split, &[json!("a"), json!(1)]).0, "split");
+        assert_eq!(type_err(split, &[json!(1), json!(",")]).0, "split");
+    }
+
+    #[test]
+    fn join_stringifies_scalars() {
+        assert_eq!(
+            ok(join, &[json!(["a", 1, 2.5, true, null]), json!("-")]),
+            json!("a-1-2.5-true-")
+        );
+        assert_eq!(ok(join, &[json!([]), json!(",")]), json!(""));
+        assert_eq!(ok(join, &[json!(["x"]), json!(",")]), json!("x"));
+    }
+
+    #[test]
+    fn join_serializes_composites_as_json() {
+        assert_eq!(
+            ok(join, &[json!([[1, 2], {"a": 1}]), json!(" ")]),
+            json!(r#"[1,2] {"a":1}"#)
+        );
+    }
+
+    #[test]
+    fn join_rejects_non_list_and_non_string_separator() {
+        assert_eq!(
+            type_err(join, &[json!("abc"), json!(",")]),
+            ("join".into(), "string".into())
+        );
+        assert_eq!(type_err(join, &[json!(["a"]), json!(null)]).0, "join");
+    }
+
+    #[test]
+    fn replace_replaces_every_occurrence() {
+        assert_eq!(
+            ok(replace, &[json!("a.b.c"), json!("."), json!("/")]),
+            json!("a/b/c")
+        );
+        assert_eq!(
+            ok(replace, &[json!("abc"), json!("x"), json!("y")]),
+            json!("abc")
+        );
+        assert_eq!(
+            ok(replace, &[json!("aaa"), json!("a"), json!("")]),
+            json!("")
+        );
+        // An empty pattern matches at every boundary.
+        assert_eq!(
+            ok(replace, &[json!("ab"), json!(""), json!("-")]),
+            json!("-a-b-")
+        );
+        assert_eq!(
+            type_err(replace, &[json!("a"), json!("a"), json!(1)]).0,
+            "replace"
+        );
+    }
+
+    #[test]
+    fn str_len_counts_chars_not_bytes() {
+        assert_eq!(ok(str_len, &[json!("")]), json!(0));
+        assert_eq!(ok(str_len, &[json!("abc")]), json!(3));
+        assert_eq!(ok(str_len, &[json!("héllo")]), json!(5));
+        assert_eq!(ok(str_len, &[json!("日本語")]), json!(3));
+        assert_eq!(type_err(str_len, &[json!([1])]).0, "str-len");
+    }
+
+    #[test]
+    fn str_concatenates_scalars_and_skips_nil() {
+        assert_eq!(ok(str_concat, &[]), json!(""));
+        assert_eq!(
+            ok(
+                str_concat,
+                &[json!("a"), json!(1), json!(null), json!(false), json!(0.5)]
+            ),
+            json!("a1false0.5")
+        );
+    }
+
+    #[test]
+    fn str_reports_the_position_of_a_composite() {
+        assert_eq!(
+            type_err(str_concat, &[json!("a"), json!("b"), json!([1])]),
+            ("str".into(), "list at position 2".into())
+        );
+        assert_eq!(type_err(str_concat, &[json!({})]).1, "map at position 0");
+    }
+
+    #[test]
+    fn prefix_suffix_and_contains() {
+        assert_eq!(ok(starts_with, &[json!("hello"), json!("he")]), json!(true));
+        assert_eq!(
+            ok(starts_with, &[json!("hello"), json!("lo")]),
+            json!(false)
+        );
+        assert_eq!(ok(starts_with, &[json!("hello"), json!("")]), json!(true));
+        assert_eq!(ok(ends_with, &[json!("hello"), json!("lo")]), json!(true));
+        assert_eq!(ok(ends_with, &[json!("hello"), json!("he")]), json!(false));
+        assert_eq!(ok(ends_with, &[json!(""), json!("")]), json!(true));
+        assert_eq!(
+            ok(contains_str, &[json!("hello"), json!("ell")]),
+            json!(true)
+        );
+        assert_eq!(
+            ok(contains_str, &[json!("hello"), json!("xyz")]),
+            json!(false)
+        );
+        assert_eq!(
+            ok(contains_str, &[json!("日本語"), json!("本")]),
+            json!(true)
+        );
+        assert_eq!(
+            ok(contains_str, &[json!("Hello"), json!("hello")]),
+            json!(false),
+            "matching is case-sensitive"
+        );
+    }
+
+    #[test]
+    fn prefix_suffix_and_contains_reject_non_strings() {
+        assert_eq!(
+            type_err(starts_with, &[json!(1), json!("1")]).0,
+            "starts-with?"
+        );
+        assert_eq!(type_err(ends_with, &[json!("1"), json!(1)]).0, "ends-with?");
+        assert_eq!(
+            type_err(contains_str, &[json!(["a"]), json!("a")]).0,
+            "contains-str?"
+        );
+    }
+
+    #[test]
+    fn substr_with_start_only() {
+        assert_eq!(ok(substr, &[json!("hello"), json!(1)]), json!("ello"));
+        assert_eq!(ok(substr, &[json!("hello"), json!(0)]), json!("hello"));
+        assert_eq!(ok(substr, &[json!("hello"), json!(5)]), json!(""));
+        assert_eq!(ok(substr, &[json!("hello"), json!(99)]), json!(""));
+    }
+
+    #[test]
+    fn substr_with_length() {
+        assert_eq!(
+            ok(substr, &[json!("hello"), json!(1), json!(3)]),
+            json!("ell")
+        );
+        assert_eq!(ok(substr, &[json!("hello"), json!(1), json!(0)]), json!(""));
+        assert_eq!(
+            ok(substr, &[json!("hello"), json!(3), json!(99)]),
+            json!("lo")
+        );
+        assert_eq!(
+            ok(substr, &[json!("hello"), json!(1), json!(-2)]),
+            json!("")
+        );
+    }
+
+    #[test]
+    fn substr_negative_start_counts_from_the_end_and_clamps() {
+        assert_eq!(ok(substr, &[json!("hello"), json!(-3)]), json!("llo"));
+        assert_eq!(
+            ok(substr, &[json!("hello"), json!(-3), json!(2)]),
+            json!("ll")
+        );
+        assert_eq!(ok(substr, &[json!("hello"), json!(-99)]), json!("hello"));
+    }
+
+    #[test]
+    fn substr_indexes_by_char() {
+        assert_eq!(
+            ok(substr, &[json!("日本語です"), json!(1), json!(2)]),
+            json!("本語")
+        );
+        assert_eq!(ok(substr, &[json!(""), json!(0), json!(5)]), json!(""));
+    }
+
+    #[test]
+    fn substr_truncates_fractional_indices() {
+        assert_eq!(
+            ok(substr, &[json!("hello"), json!(1.9), json!(2.9)]),
+            json!("el")
+        );
+    }
+
+    #[test]
+    fn substr_huge_length_does_not_overflow() {
+        assert_eq!(
+            ok(substr, &[json!("hello"), json!(2), json!(1e300)]),
+            json!("llo")
+        );
+    }
+
+    #[test]
+    fn substr_rejects_non_numbers() {
+        assert_eq!(type_err(substr, &[json!("a"), json!("0")]).0, "substr");
+        assert_eq!(
+            type_err(substr, &[json!("a"), json!(0), json!(null)]).0,
+            "substr"
+        );
+        assert_eq!(type_err(substr, &[json!(1), json!(0)]).0, "substr");
+    }
+
+    #[test]
+    fn every_builtin_is_a_core_builtin_with_sane_arity() {
+        assert_eq!(BUILTINS.len(), 13);
+        for b in BUILTINS {
+            assert!(b.module.is_none(), "{} should be core", b.name);
+            assert!(b.min_args <= b.max_args, "{} arity", b.name);
+        }
+    }
+}
+
 // Copyright (c) 2026 Durable Programming, LLC.

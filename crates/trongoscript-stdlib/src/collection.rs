@@ -406,4 +406,330 @@ mod tests {
         let deep = nest(MAX_DEEP_MERGE_DEPTH + 1);
         assert!(deep_merge(&[deep.clone(), deep]).is_err());
     }
+
+    #[test]
+    fn deep_merge_does_not_merge_into_a_map_from_a_non_map() {
+        // The left side holds a scalar, so the right map replaces it
+        // wholesale rather than being merged into anything.
+        assert_eq!(
+            deep_merge(&[json!({"a": 1}), json!({"a": {"b": 2}})]).unwrap(),
+            json!({"a": {"b": 2}})
+        );
+    }
+
+    fn type_err(f: fn(&[Value]) -> BuiltinResult, args: &[Value]) -> (String, String) {
+        match f(args) {
+            Err(BuiltinError::TypeError { function, got, .. }) => (function, got),
+            other => panic!("expected a type error, got {other:?}"),
+        }
+    }
+
+    fn arg_err(f: fn(&[Value]) -> BuiltinResult, args: &[Value]) -> String {
+        match f(args) {
+            Err(BuiltinError::ArgError { function, .. }) => function,
+            other => panic!("expected an argument error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn count_handles_every_countable_kind() {
+        assert_eq!(count(&[json!([1, 2, 3])]).unwrap(), json!(3));
+        assert_eq!(count(&[json!([])]).unwrap(), json!(0));
+        assert_eq!(count(&[json!({"a": 1, "b": 2})]).unwrap(), json!(2));
+        assert_eq!(count(&[json!("héllo")]).unwrap(), json!(5));
+        assert_eq!(count(&[json!(null)]).unwrap(), json!(0));
+    }
+
+    #[test]
+    fn count_rejects_numbers_and_bools() {
+        assert_eq!(
+            type_err(count, &[json!(5)]),
+            ("count".into(), "number".into())
+        );
+        assert_eq!(type_err(count, &[json!(true)]).1, "bool");
+    }
+
+    #[test]
+    fn first_last_rest() {
+        let l = json!([1, 2, 3]);
+        assert_eq!(first(std::slice::from_ref(&l)).unwrap(), json!(1));
+        assert_eq!(last(std::slice::from_ref(&l)).unwrap(), json!(3));
+        assert_eq!(rest(&[l]).unwrap(), json!([2, 3]));
+        assert_eq!(rest(&[json!([1])]).unwrap(), json!([]));
+    }
+
+    #[test]
+    fn first_last_rest_on_empty_list() {
+        assert_eq!(first(&[json!([])]).unwrap(), json!(null));
+        assert_eq!(last(&[json!([])]).unwrap(), json!(null));
+        assert_eq!(rest(&[json!([])]).unwrap(), json!([]));
+    }
+
+    #[test]
+    fn first_last_rest_reject_non_lists() {
+        assert_eq!(type_err(first, &[json!("abc")]).0, "first");
+        assert_eq!(type_err(last, &[json!(null)]).0, "last");
+        assert_eq!(type_err(rest, &[json!({})]).0, "rest");
+    }
+
+    #[test]
+    fn nth_in_bounds() {
+        assert_eq!(nth(&[json!(["a", "b"]), json!(0)]).unwrap(), json!("a"));
+        assert_eq!(nth(&[json!(["a", "b"]), json!(1)]).unwrap(), json!("b"));
+    }
+
+    #[test]
+    fn nth_out_of_bounds_reports_index_and_len() {
+        for i in [-1i64, 2, 100] {
+            match nth(&[json!(["a", "b"]), json!(i)]) {
+                Err(BuiltinError::IndexOutOfBounds { index, len, .. }) => {
+                    assert_eq!((index, len), (i, 2));
+                }
+                other => panic!("expected out of bounds for {i}, got {other:?}"),
+            }
+        }
+        assert!(matches!(
+            nth(&[json!([]), json!(0)]),
+            Err(BuiltinError::IndexOutOfBounds { .. })
+        ));
+    }
+
+    #[test]
+    fn nth_rejects_non_integer_index() {
+        assert_eq!(type_err(nth, &[json!([1]), json!(0.5)]).1, "number");
+        assert_eq!(type_err(nth, &[json!([1]), json!("0")]).1, "string");
+        assert_eq!(type_err(nth, &[json!("ab"), json!(0)]).1, "string");
+    }
+
+    #[test]
+    fn list_cons_conj() {
+        assert_eq!(list(&[]).unwrap(), json!([]));
+        assert_eq!(list(&[json!(1), json!([2])]).unwrap(), json!([1, [2]]));
+        assert_eq!(cons(&[json!(0), json!([1, 2])]).unwrap(), json!([0, 1, 2]));
+        assert_eq!(cons(&[json!([0]), json!([])]).unwrap(), json!([[0]]));
+        assert_eq!(conj(&[json!([1])]).unwrap(), json!([1]));
+        assert_eq!(
+            conj(&[json!([1]), json!(2), json!(3)]).unwrap(),
+            json!([1, 2, 3])
+        );
+    }
+
+    #[test]
+    fn cons_and_conj_reject_bad_input() {
+        assert_eq!(type_err(cons, &[json!(0), json!("ab")]).0, "cons");
+        assert_eq!(type_err(conj, &[json!({}), json!(1)]).0, "conj");
+        assert_eq!(arg_err(conj, &[]), "conj");
+    }
+
+    #[test]
+    fn concat_and_reverse() {
+        assert_eq!(concat(&[]).unwrap(), json!([]));
+        assert_eq!(
+            concat(&[json!([1]), json!([]), json!([2, [3]])]).unwrap(),
+            json!([1, 2, [3]])
+        );
+        assert_eq!(type_err(concat, &[json!([1]), json!(2)]).0, "concat");
+        assert_eq!(reverse(&[json!([1, 2, 3])]).unwrap(), json!([3, 2, 1]));
+        assert_eq!(reverse(&[json!([])]).unwrap(), json!([]));
+        assert_eq!(type_err(reverse, &[json!("abc")]).0, "reverse");
+    }
+
+    #[test]
+    fn range_forms() {
+        assert_eq!(range(&[json!(3)]).unwrap(), json!([0, 1, 2]));
+        assert_eq!(range(&[json!(0)]).unwrap(), json!([]));
+        assert_eq!(range(&[json!(-2)]).unwrap(), json!([]));
+        assert_eq!(range(&[json!(2), json!(5)]).unwrap(), json!([2, 3, 4]));
+        assert_eq!(range(&[json!(5), json!(2)]).unwrap(), json!([]));
+        assert_eq!(
+            range(&[json!(0), json!(10), json!(3)]).unwrap(),
+            json!([0, 3, 6, 9])
+        );
+        assert_eq!(
+            range(&[json!(5), json!(0), json!(-2)]).unwrap(),
+            json!([5, 3, 1])
+        );
+        assert_eq!(range(&[json!(0), json!(5), json!(-1)]).unwrap(), json!([]));
+    }
+
+    #[test]
+    fn range_with_fractional_step() {
+        assert_eq!(
+            range(&[json!(0), json!(2), json!(0.5)]).unwrap(),
+            json!([0, 0.5, 1, 1.5])
+        );
+    }
+
+    #[test]
+    #[ignore = "bug: accumulating a float step drifts, so (range 0 1 0.1) yields 11 elements ending at 0.999..."]
+    fn range_with_inexact_float_step_has_the_expected_length() {
+        let out = range(&[json!(0), json!(1), json!(0.1)]).unwrap();
+        assert_eq!(out.as_array().unwrap().len(), 10);
+    }
+
+    #[test]
+    fn range_treats_non_numeric_bounds_as_defaults() {
+        // Non-numbers are not rejected: bounds fall back to 0 and the
+        // step to 1.
+        assert_eq!(range(&[json!("5")]).unwrap(), json!([]));
+        assert_eq!(
+            range(&[json!(0), json!(3), json!(null)]).unwrap(),
+            json!([0, 1, 2])
+        );
+    }
+
+    #[test]
+    fn range_rejects_zero_step_and_bad_arity() {
+        assert_eq!(arg_err(range, &[json!(0), json!(5), json!(0)]), "range");
+        assert_eq!(arg_err(range, &[]), "range");
+        assert_eq!(
+            arg_err(range, &[json!(0), json!(1), json!(1), json!(1)]),
+            "range"
+        );
+    }
+
+    #[test]
+    fn keys_and_values_preserve_order() {
+        let m = json!({"b": 1, "a": [2]});
+        let k = keys(std::slice::from_ref(&m)).unwrap();
+        let v = values(&[m]).unwrap();
+        // Order is whatever the map iterates in; keys and values agree.
+        assert_eq!(k.as_array().unwrap().len(), 2);
+        let pairs: Vec<(Value, Value)> = k
+            .as_array()
+            .unwrap()
+            .iter()
+            .cloned()
+            .zip(v.as_array().unwrap().iter().cloned())
+            .collect();
+        assert!(pairs.contains(&(json!("a"), json!([2]))));
+        assert!(pairs.contains(&(json!("b"), json!(1))));
+        assert_eq!(keys(&[json!({})]).unwrap(), json!([]));
+        assert_eq!(type_err(keys, &[json!([])]).0, "keys");
+        assert_eq!(type_err(values, &[json!(null)]).0, "values");
+    }
+
+    #[test]
+    fn get_from_map() {
+        let m = json!({"a": 1, "1": "one", "true": "yes"});
+        assert_eq!(get(&[m.clone(), json!("a")]).unwrap(), json!(1));
+        assert_eq!(get(&[m.clone(), json!("z")]).unwrap(), json!(null));
+        assert_eq!(get(&[m.clone(), json!("z"), json!(0)]).unwrap(), json!(0));
+        // Non-string keys are stringified.
+        assert_eq!(get(&[m.clone(), json!(1)]).unwrap(), json!("one"));
+        assert_eq!(get(&[m, json!(true)]).unwrap(), json!("yes"));
+    }
+
+    #[test]
+    fn get_present_null_is_not_replaced_by_default() {
+        assert_eq!(
+            get(&[json!({"a": null}), json!("a"), json!(7)]).unwrap(),
+            json!(null)
+        );
+    }
+
+    #[test]
+    fn get_from_list() {
+        let l = json!([10, 20]);
+        assert_eq!(get(&[l.clone(), json!(1)]).unwrap(), json!(20));
+        assert_eq!(get(&[l.clone(), json!(2)]).unwrap(), json!(null));
+        assert_eq!(
+            get(&[l.clone(), json!(-1), json!("d")]).unwrap(),
+            json!("d")
+        );
+        assert_eq!(type_err(get, &[l.clone(), json!("0")]).0, "get");
+        assert_eq!(type_err(get, &[l, json!(0.5)]).0, "get");
+    }
+
+    #[test]
+    fn get_from_nil_returns_default() {
+        assert_eq!(get(&[json!(null), json!("a")]).unwrap(), json!(null));
+        assert_eq!(get(&[json!(null), json!("a"), json!(3)]).unwrap(), json!(3));
+    }
+
+    #[test]
+    fn get_rejects_scalars() {
+        assert_eq!(
+            type_err(get, &[json!("abc"), json!(0)]),
+            ("get".into(), "string".into())
+        );
+        assert_eq!(type_err(get, &[json!(5), json!(0)]).1, "number");
+    }
+
+    #[test]
+    fn assoc_sets_one_or_many_keys_without_mutating_input() {
+        let m = json!({"a": 1});
+        assert_eq!(
+            assoc(&[m.clone(), json!("b"), json!(2)]).unwrap(),
+            json!({"a": 1, "b": 2})
+        );
+        assert_eq!(
+            assoc(&[m.clone(), json!("a"), json!(9), json!(3), json!(null)]).unwrap(),
+            json!({"a": 9, "3": null})
+        );
+        assert_eq!(m, json!({"a": 1}));
+    }
+
+    #[test]
+    fn assoc_rejects_bad_arity_and_non_maps() {
+        assert_eq!(arg_err(assoc, &[]), "assoc");
+        assert_eq!(arg_err(assoc, &[json!({}), json!("a")]), "assoc");
+        assert_eq!(
+            arg_err(assoc, &[json!({}), json!("a"), json!(1), json!("b")]),
+            "assoc"
+        );
+        assert_eq!(
+            type_err(assoc, &[json!([]), json!("a"), json!(1)]).0,
+            "assoc"
+        );
+    }
+
+    #[test]
+    fn merge_is_shallow_and_rightmost_wins() {
+        assert_eq!(merge(&[]).unwrap(), json!({}));
+        assert_eq!(
+            merge(&[json!({"a": {"x": 1}, "b": 1}), json!({"a": {"y": 2}})]).unwrap(),
+            json!({"a": {"y": 2}, "b": 1})
+        );
+        assert_eq!(type_err(merge, &[json!({}), json!(null)]).0, "merge");
+    }
+
+    #[test]
+    fn contains_checks_list_membership_by_value() {
+        let l = json!([1, "a", [2], {"k": 1}]);
+        assert_eq!(contains_q(&[l.clone(), json!("a")]).unwrap(), json!(true));
+        assert_eq!(contains_q(&[l.clone(), json!([2])]).unwrap(), json!(true));
+        assert_eq!(
+            contains_q(&[l.clone(), json!({"k": 1})]).unwrap(),
+            json!(true)
+        );
+        assert_eq!(contains_q(&[l.clone(), json!("1")]).unwrap(), json!(false));
+        assert_eq!(contains_q(&[json!([]), json!(null)]).unwrap(), json!(false));
+    }
+
+    #[test]
+    fn contains_checks_map_keys_not_values() {
+        let m = json!({"a": "b", "1": 0});
+        assert_eq!(contains_q(&[m.clone(), json!("a")]).unwrap(), json!(true));
+        assert_eq!(contains_q(&[m.clone(), json!("b")]).unwrap(), json!(false));
+        assert_eq!(contains_q(&[m, json!(1)]).unwrap(), json!(true));
+    }
+
+    #[test]
+    fn contains_rejects_strings_and_nil() {
+        assert_eq!(
+            type_err(contains_q, &[json!("abc"), json!("a")]),
+            ("contains?".into(), "string".into())
+        );
+        assert_eq!(type_err(contains_q, &[json!(null), json!("a")]).1, "null");
+    }
+
+    #[test]
+    fn every_builtin_is_a_core_builtin_with_sane_arity() {
+        assert_eq!(BUILTINS.len(), 18);
+        for b in BUILTINS {
+            assert!(b.module.is_none(), "{} should be core", b.name);
+            assert!(b.min_args <= b.max_args, "{} arity", b.name);
+        }
+    }
 }

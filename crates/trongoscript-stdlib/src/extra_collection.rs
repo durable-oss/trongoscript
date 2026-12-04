@@ -350,6 +350,266 @@ mod tests {
     fn uniq_of_empty_is_empty() {
         assert_eq!(uniq_of(json!([])), json!([]));
     }
+
+    #[test]
+    fn uniq_rejects_non_lists() {
+        assert_eq!(type_err(uniq, &[json!("aab")]).0, "uniq");
+    }
+
+    fn type_err(f: fn(&[Value]) -> BuiltinResult, args: &[Value]) -> (String, String) {
+        match f(args) {
+            Err(BuiltinError::TypeError { function, got, .. }) => (function, got),
+            other => panic!("expected a type error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sort_orders_homogeneous_lists() {
+        assert_eq!(
+            sort(&[json!([3, 1.5, -2, 0])]).unwrap(),
+            json!([-2, 0, 1.5, 3])
+        );
+        assert_eq!(
+            sort(&[json!(["b", "B", "a"])]).unwrap(),
+            json!(["B", "a", "b"])
+        );
+        assert_eq!(
+            sort(&[json!([true, false, true])]).unwrap(),
+            json!([false, true, true])
+        );
+        assert_eq!(sort(&[json!([null, null])]).unwrap(), json!([null, null]));
+        assert_eq!(sort(&[json!([])]).unwrap(), json!([]));
+    }
+
+    #[test]
+    fn sort_is_stable_and_does_not_mutate_input() {
+        let input = json!([2, 1.0, 1, 2.0]);
+        // 1.0 and 1 compare equal, so their relative order is kept.
+        assert_eq!(
+            sort(std::slice::from_ref(&input)).unwrap(),
+            json!([1.0, 1, 2, 2.0])
+        );
+        assert_eq!(input, json!([2, 1.0, 1, 2.0]));
+    }
+
+    #[test]
+    fn sort_rejects_mixed_types_and_composites() {
+        match sort(&[json!([1, "a"])]) {
+            Err(BuiltinError::Failed { function, message }) => {
+                assert_eq!(function, "sort");
+                assert!(message.contains("cannot compare"), "{message}");
+            }
+            other => panic!("expected failure, got {other:?}"),
+        }
+        assert!(sort(&[json!([[2], [1]])]).is_err());
+        assert!(sort(&[json!([{"a": 1}, {"a": 0}])]).is_err());
+        assert!(sort(&[json!([null, 0])]).is_err());
+        // A single element is never compared, so even a composite passes.
+        assert_eq!(sort(&[json!([[1]])]).unwrap(), json!([[1]]));
+        assert_eq!(type_err(sort, &[json!({})]).0, "sort");
+    }
+
+    #[test]
+    fn sum_and_avg() {
+        assert_eq!(sum(&[json!([])]).unwrap(), json!(0));
+        assert_eq!(sum(&[json!([1, 2, 3])]).unwrap(), json!(6));
+        assert_eq!(sum(&[json!([0.5, 0.25])]).unwrap(), json!(0.75));
+        assert_eq!(sum(&[json!([1.5, 1.5])]).unwrap(), json!(3));
+        assert_eq!(avg(&[json!([])]).unwrap(), json!(null));
+        assert_eq!(avg(&[json!([1, 2, 3, 4])]).unwrap(), json!(2.5));
+        assert_eq!(avg(&[json!([-2, 2])]).unwrap(), json!(0));
+    }
+
+    #[test]
+    fn sum_and_avg_reject_non_numbers() {
+        assert_eq!(
+            type_err(sum, &[json!([1, "2"])]),
+            ("sum".into(), "list containing string".into())
+        );
+        assert_eq!(
+            type_err(avg, &[json!([1, null])]),
+            ("avg".into(), "list containing null".into())
+        );
+        assert_eq!(type_err(sum, &[json!(5)]).0, "sum");
+        assert_eq!(type_err(avg, &[json!("12")]).0, "avg");
+    }
+
+    #[test]
+    #[ignore = "bug: sum accumulates in f64, so integers above 2^53 lose precision"]
+    fn sum_keeps_large_integers_exact() {
+        assert_eq!(
+            sum(&[json!([9_007_199_254_740_993i64, 0])]).unwrap(),
+            json!(9_007_199_254_740_993i64)
+        );
+    }
+
+    #[test]
+    fn flatten_is_one_level_deep() {
+        assert_eq!(
+            flatten(&[json!([1, [2, [3]], [], "a", {"k": [4]}])]).unwrap(),
+            json!([1, 2, [3], "a", {"k": [4]}])
+        );
+        assert_eq!(flatten(&[json!([])]).unwrap(), json!([]));
+        assert_eq!(type_err(flatten, &[json!(null)]).0, "flatten");
+    }
+
+    #[test]
+    fn partition_chunks_with_short_tail() {
+        assert_eq!(
+            partition(&[json!([1, 2, 3, 4, 5]), json!(2)]).unwrap(),
+            json!([[1, 2], [3, 4], [5]])
+        );
+        assert_eq!(
+            partition(&[json!([1, 2]), json!(5)]).unwrap(),
+            json!([[1, 2]])
+        );
+        assert_eq!(partition(&[json!([]), json!(3)]).unwrap(), json!([]));
+        // Fractional sizes truncate.
+        assert_eq!(
+            partition(&[json!([1, 2, 3]), json!(2.9)]).unwrap(),
+            json!([[1, 2], [3]])
+        );
+    }
+
+    #[test]
+    fn partition_rejects_non_positive_sizes() {
+        for n in [json!(0), json!(-1), json!(0.5)] {
+            assert!(
+                matches!(
+                    partition(&[json!([1]), n.clone()]),
+                    Err(BuiltinError::ArgError { .. })
+                ),
+                "size {n}"
+            );
+        }
+        assert_eq!(
+            type_err(partition, &[json!([1]), json!("2")]).0,
+            "partition"
+        );
+    }
+
+    #[test]
+    fn zip_truncates_to_shorter_list() {
+        assert_eq!(
+            zip(&[json!([1, 2, 3]), json!(["a", "b"])]).unwrap(),
+            json!([[1, "a"], [2, "b"]])
+        );
+        assert_eq!(zip(&[json!([]), json!([1])]).unwrap(), json!([]));
+        assert_eq!(type_err(zip, &[json!([1]), json!("ab")]).0, "zip");
+    }
+
+    #[test]
+    fn take_and_drop() {
+        let l = json!([1, 2, 3]);
+        assert_eq!(take(&[json!(2), l.clone()]).unwrap(), json!([1, 2]));
+        assert_eq!(take(&[json!(0), l.clone()]).unwrap(), json!([]));
+        assert_eq!(take(&[json!(10), l.clone()]).unwrap(), json!([1, 2, 3]));
+        assert_eq!(take(&[json!(-1), l.clone()]).unwrap(), json!([]));
+        assert_eq!(drop_n(&[json!(2), l.clone()]).unwrap(), json!([3]));
+        assert_eq!(drop_n(&[json!(0), l.clone()]).unwrap(), json!([1, 2, 3]));
+        assert_eq!(drop_n(&[json!(10), l.clone()]).unwrap(), json!([]));
+        assert_eq!(drop_n(&[json!(-5), l]).unwrap(), json!([1, 2, 3]));
+    }
+
+    #[test]
+    fn take_and_drop_take_count_first() {
+        assert_eq!(type_err(take, &[json!([1]), json!(1)]).0, "take");
+        assert_eq!(type_err(drop_n, &[json!([1]), json!(1)]).0, "drop");
+        assert_eq!(type_err(take, &[json!(1), json!("ab")]).0, "take");
+    }
+
+    #[test]
+    fn frequencies_counts_scalars() {
+        assert_eq!(
+            frequencies(&[json!(["a", "b", "a", 1, true, null, null])]).unwrap(),
+            json!({"a": 2, "b": 1, "1": 1, "true": 1, "nil": 2})
+        );
+        assert_eq!(frequencies(&[json!([])]).unwrap(), json!({}));
+    }
+
+    #[test]
+    fn frequencies_merges_values_with_the_same_string_form() {
+        // Map keys are strings, so 1 and "1" land in the same bucket.
+        assert_eq!(
+            frequencies(&[json!([1, "1", true, "true"])]).unwrap(),
+            json!({"1": 2, "true": 2})
+        );
+    }
+
+    #[test]
+    fn frequencies_rejects_composites() {
+        assert_eq!(
+            type_err(frequencies, &[json!([1, [2]])]),
+            ("frequencies".into(), "list containing list".into())
+        );
+        assert_eq!(type_err(frequencies, &[json!({})]).0, "frequencies");
+    }
+
+    #[test]
+    fn pluck_reads_a_key_from_each_map() {
+        assert_eq!(
+            pluck(&[json!("n"), json!([{"n": 1}, {"m": 2}, null, {"n": [3]}])]).unwrap(),
+            json!([1, null, null, [3]])
+        );
+        assert_eq!(pluck(&[json!("n"), json!([])]).unwrap(), json!([]));
+    }
+
+    #[test]
+    fn pluck_rejects_bad_input() {
+        assert_eq!(
+            type_err(pluck, &[json!("n"), json!([{"n": 1}, 2])]).1,
+            "list containing number"
+        );
+        assert_eq!(type_err(pluck, &[json!(1), json!([])]).0, "pluck");
+        assert_eq!(type_err(pluck, &[json!("n"), json!({"n": 1})]).0, "pluck");
+    }
+
+    #[test]
+    fn group_by_buckets_maps_by_key_in_order() {
+        let rows = json!([
+            {"t": "a", "i": 0},
+            {"t": "b", "i": 1},
+            {"t": "a", "i": 2},
+            {"i": 3},
+            {"t": null, "i": 4},
+            {"t": 7, "i": 5},
+            {"t": false, "i": 6}
+        ]);
+        let out = group_by(&[json!("t"), rows]).unwrap();
+        assert_eq!(
+            out,
+            json!({
+                "a": [{"t": "a", "i": 0}, {"t": "a", "i": 2}],
+                "b": [{"t": "b", "i": 1}],
+                "nil": [{"i": 3}, {"t": null, "i": 4}],
+                "7": [{"t": 7, "i": 5}],
+                "false": [{"t": false, "i": 6}]
+            })
+        );
+        assert_eq!(group_by(&[json!("t"), json!([])]).unwrap(), json!({}));
+    }
+
+    #[test]
+    fn group_by_rejects_non_maps_and_composite_keys() {
+        assert_eq!(
+            type_err(group_by, &[json!("t"), json!([{"t": 1}, "x"])]).1,
+            "list containing string"
+        );
+        assert_eq!(
+            type_err(group_by, &[json!("t"), json!([{"t": [1]}])]),
+            ("group-by".into(), "list".into())
+        );
+        assert_eq!(type_err(group_by, &[json!(null), json!([])]).0, "group-by");
+    }
+
+    #[test]
+    fn every_builtin_belongs_to_the_collections_module() {
+        assert_eq!(BUILTINS.len(), 12);
+        for b in BUILTINS {
+            assert_eq!(b.module, Some(MODULE), "{}", b.name);
+            assert!(b.min_args <= b.max_args, "{} arity", b.name);
+        }
+    }
 }
 
 // Copyright (c) 2026 Durable Programming, LLC.
