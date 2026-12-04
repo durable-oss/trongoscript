@@ -700,4 +700,243 @@ fn print_help() {
     print!("{HELP}");
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::path::Path;
+
+    fn fuel_args(argv: &[&str]) -> FuelArgs {
+        let mut full = vec!["trongo", "eval"];
+        full.extend_from_slice(argv);
+        match Cli::try_parse_from(full).expect("arguments parse").command {
+            Command::Eval(a) => a.fuel,
+            other => panic!("expected eval, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_definition_is_consistent() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn default_fuel_args_give_default_limits() {
+        assert_eq!(fuel_args(&[]).limits(), FuelLimits::default());
+    }
+
+    #[test]
+    fn untrusted_selects_the_strict_preset() {
+        assert_eq!(fuel_args(&["--untrusted"]).limits(), FuelLimits::strict());
+    }
+
+    #[test]
+    fn no_limits_lifts_work_budgets_but_not_depth() {
+        let l = fuel_args(&["--no-limits"]).limits();
+        assert_eq!(l, FuelLimits::unlimited());
+        assert_eq!(l.max_steps, u64::MAX);
+        assert_eq!(l.max_call_depth, FuelLimits::DEFAULT.max_call_depth);
+    }
+
+    #[test]
+    fn untrusted_and_no_limits_conflict() {
+        let err = Cli::try_parse_from(["trongo", "eval", "--untrusted", "--no-limits"])
+            .expect_err("flags conflict");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn individual_flags_override_the_preset() {
+        let l = fuel_args(&[
+            "--untrusted",
+            "--max-steps",
+            "7",
+            "--max-call-depth",
+            "8",
+            "--max-eval-depth",
+            "9",
+            "--max-value-len",
+            "10",
+            "--max-alloc",
+            "11",
+        ])
+        .limits();
+        assert_eq!(
+            l,
+            FuelLimits {
+                max_steps: 7,
+                max_call_depth: 8,
+                max_eval_depth: 9,
+                max_value_len: 10,
+                max_total_alloc: 11,
+            }
+        );
+    }
+
+    #[test]
+    fn depth_flags_are_clamped_to_stack_safe_ceilings() {
+        let l = fuel_args(&[
+            "--max-call-depth",
+            "100000000",
+            "--max-eval-depth",
+            "100000000",
+        ])
+        .limits();
+        assert_eq!(l.max_call_depth, FuelLimits::STACK_SAFE_CALL_DEPTH);
+        assert_eq!(l.max_eval_depth, FuelLimits::STACK_SAFE_EVAL_DEPTH);
+    }
+
+    #[test]
+    fn work_budgets_are_not_clamped() {
+        let l = fuel_args(&["--max-steps", "18446744073709551615"]).limits();
+        assert_eq!(l.max_steps, u64::MAX);
+    }
+
+    #[test]
+    fn parse_mount_splits_on_the_first_equals() {
+        assert_eq!(parse_mount("/tom=./tom").unwrap(), ("/tom", "./tom"));
+        assert_eq!(parse_mount("/a=b=c").unwrap(), ("/a", "b=c"));
+    }
+
+    #[test]
+    fn parse_mount_rejects_malformed_specs() {
+        for bad in ["/tom", "=./tom", "/tom=", "", "="] {
+            let msg = parse_mount(bad).unwrap_err().to_string();
+            assert!(msg.contains("expects VIRTUAL=HOST"), "{bad:?}: {msg}");
+        }
+    }
+
+    #[test]
+    fn parse_mount_requires_an_absolute_virtual_path() {
+        let msg = parse_mount("tom=./tom").unwrap_err().to_string();
+        assert!(msg.contains("absolute virtual path"), "{msg}");
+    }
+
+    #[test]
+    fn guess_format_from_extension() {
+        let g = |p: &str| guess_format_from_path(Path::new(p));
+        assert_eq!(g("a.json"), Some(Format::Json));
+        assert_eq!(g("a.yaml"), Some(Format::Yaml));
+        assert_eq!(g("a.yml"), Some(Format::Yaml));
+        assert_eq!(g("dir/a.toml"), Some(Format::Toml));
+        assert_eq!(g("a.trongo"), None);
+        assert_eq!(g("a.JSON"), None);
+        assert_eq!(g("noext"), None);
+        assert_eq!(g("-"), None);
+    }
+
+    #[test]
+    fn format_converts_to_the_matching_output_format() {
+        assert_eq!(OutputFormat::from(Format::Json), OutputFormat::Json);
+        assert_eq!(OutputFormat::from(Format::Yaml), OutputFormat::Yaml);
+        assert_eq!(OutputFormat::from(Format::Toml), OutputFormat::Toml);
+    }
+
+    #[test]
+    fn parse_document_reads_each_format_to_the_same_value() {
+        let want = json!({"a": 1, "b": [true, "x"]});
+        assert_eq!(
+            parse_document(r#"{"a":1,"b":[true,"x"]}"#, Format::Json).unwrap(),
+            want
+        );
+        assert_eq!(
+            parse_document("a: 1\nb: [true, x]\n", Format::Yaml).unwrap(),
+            want
+        );
+        assert_eq!(
+            parse_document("a = 1\nb = [true, \"x\"]\n", Format::Toml).unwrap(),
+            want
+        );
+    }
+
+    #[test]
+    fn parse_document_names_the_format_on_error() {
+        for (raw, fmt, label) in [
+            ("{", Format::Json, "parsing JSON"),
+            (": : :", Format::Yaml, "parsing YAML"),
+            ("a = ", Format::Toml, "parsing TOML"),
+        ] {
+            let msg = parse_document(raw, fmt).unwrap_err().to_string();
+            assert_eq!(msg, label);
+        }
+    }
+
+    #[test]
+    fn toml_from_json_maps_scalars_and_collections() {
+        use toml::Value as T;
+        assert_eq!(toml_from_json(json!(true)), Some(T::Boolean(true)));
+        assert_eq!(toml_from_json(json!(-4)), Some(T::Integer(-4)));
+        assert_eq!(toml_from_json(json!(1.5)), Some(T::Float(1.5)));
+        assert_eq!(toml_from_json(json!("s")), Some(T::String("s".into())));
+        assert_eq!(
+            toml_from_json(json!([1, "a"])),
+            Some(T::Array(vec![T::Integer(1), T::String("a".into())]))
+        );
+        let table = toml_from_json(json!({"k": {"n": 2}})).unwrap();
+        assert_eq!(table["k"]["n"], T::Integer(2));
+    }
+
+    #[test]
+    fn toml_from_json_turns_null_into_an_empty_string() {
+        // TOML has no null; the CLI writes an empty string in its place.
+        assert_eq!(
+            toml_from_json(serde_json::Value::Null),
+            Some(toml::Value::String(String::new()))
+        );
+        assert_eq!(
+            toml_from_json(json!({"a": null})).unwrap()["a"],
+            toml::Value::String(String::new())
+        );
+    }
+
+    #[test]
+    fn toml_from_json_falls_back_to_float_beyond_i64() {
+        assert_eq!(
+            toml_from_json(json!(u64::MAX)),
+            Some(toml::Value::Float(u64::MAX as f64))
+        );
+    }
+
+    #[test]
+    fn resource_limit_errors_are_tagged() {
+        let e = classify_eval_error(trongoscript::EvalError::FuelExhausted { limit: 5 });
+        let hit = e.downcast_ref::<ResourceLimitHit>().expect("tagged");
+        assert!(hit.to_string().starts_with("resource limit exceeded: "));
+        assert!(hit.to_string().contains("5 steps"));
+    }
+
+    #[test]
+    fn script_errors_are_not_tagged() {
+        let e = classify_eval_error(trongoscript::EvalError::UndefinedFunction("nope".into()));
+        assert!(e.downcast_ref::<ResourceLimitHit>().is_none());
+        assert_eq!(e.to_string(), "undefined function `nope`");
+    }
+
+    #[test]
+    fn mount_without_root_is_refused() {
+        let err = make_context(None, &["/a=b".into()], Some(1), &fuel_args(&[]))
+            .err()
+            .expect("refused");
+        assert_eq!(err.to_string(), "--mount requires --root");
+    }
+
+    #[test]
+    fn make_context_applies_the_fuel_limits() {
+        let ctx = make_context(None, &[], Some(1), &fuel_args(&["--untrusted"])).unwrap();
+        assert_eq!(*ctx.fuel.limits(), FuelLimits::strict());
+    }
+
+    #[test]
+    fn default_seed_reads_the_clock() {
+        // Any time after 2020-01-01 in millis.
+        assert!(default_seed() > 1_577_836_800_000);
+    }
+
+    #[test]
+    fn interpreter_stack_sizes_are_descending() {
+        assert!(INTERPRETER_STACK_SIZES.windows(2).all(|w| w[0] > w[1]));
+    }
+}
+
 // Copyright (c) 2026 Durable Programming, LLC.
