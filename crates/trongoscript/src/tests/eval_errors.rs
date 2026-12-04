@@ -122,7 +122,10 @@ fn unknown_function() {
 #[test]
 fn builtin_arity_messages() {
     assert_eq!(arity("(upcase)"), ("upcase".into(), "1".into(), 0));
-    assert_eq!(arity(r#"(upcase "a" "b")"#), ("upcase".into(), "1".into(), 2));
+    assert_eq!(
+        arity(r#"(upcase "a" "b")"#),
+        ("upcase".into(), "1".into(), 2)
+    );
     assert_eq!(arity("(range 1 2 3 4)"), ("range".into(), "1-3".into(), 4));
 }
 
@@ -349,12 +352,18 @@ fn macro_arity_is_checked() {
 
 #[test]
 fn macro_rest_param_collects_forms() {
-    assert_eq!(ok("(defmacro my-list [& xs] `[~@xs]) (my-list 1 (+ 1 1))"), json!([1, 2]));
+    assert_eq!(
+        ok("(defmacro my-list [& xs] `[~@xs]) (my-list 1 (+ 1 1))"),
+        json!([1, 2])
+    );
 }
 
 #[test]
 fn macroexpand_arity_and_unquoted_targets() {
-    assert_eq!(arity("(macroexpand)"), ("macroexpand".into(), "1".into(), 0));
+    assert_eq!(
+        arity("(macroexpand)"),
+        ("macroexpand".into(), "1".into(), 0)
+    );
     // A non-macro, non-quoted form is returned unchanged as data.
     assert_eq!(ok("(macroexpand 5)"), json!(5));
     assert_eq!(ok("(macroexpand '(+ 1 2))"), json!(["+", 1, 2]));
@@ -377,7 +386,10 @@ fn macro_with_several_body_forms_expands_to_do() {
 
 #[test]
 fn macro_body_substitutes_inside_vectors_and_maps() {
-    assert_eq!(ok("(defmacro pair [x] [x x]) (pair (+ 1 2))"), json!([3, 3]));
+    assert_eq!(
+        ok("(defmacro pair [x] [x x]) (pair (+ 1 2))"),
+        json!([3, 3])
+    );
     assert_eq!(
         ok("(defmacro wrap [x] {:v x}) (wrap (* 2 4))"),
         json!({"v": 8})
@@ -390,7 +402,10 @@ fn macro_body_substitutes_inside_vectors_and_maps() {
 
 #[test]
 fn quasiquote_arity() {
-    assert_eq!(arity("(quasiquote a b)"), ("quasiquote".into(), "1".into(), 2));
+    assert_eq!(
+        arity("(quasiquote a b)"),
+        ("quasiquote".into(), "1".into(), 2)
+    );
 }
 
 #[test]
@@ -421,7 +436,10 @@ fn nested_quasiquote_only_evaluates_the_outermost_level() {
 
 #[test]
 fn quasiquote_round_trips_maps_from_values() {
-    assert_eq!(ok("(def m {:a [1 nil]}) `(x ~m)"), json!(["x", {"a": [1, null]}]));
+    assert_eq!(
+        ok("(def m {:a [1 nil]}) `(x ~m)"),
+        json!(["x", {"a": [1, null]}])
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -475,18 +493,21 @@ fn include_depth_is_limited() {
     );
     let e = eval_source(r#"(include "a.trongo")"#, &mut ctx).unwrap_err();
     assert!(
-        matches!(e, EvalError::Sandbox(SandboxError::IncludeTooDeep { max: 2 })),
+        matches!(
+            e,
+            EvalError::Sandbox(SandboxError::IncludeTooDeep { max: 2 })
+        ),
         "{e:?}"
     );
 
     let mut ctx = memory_ctx(
-        &[
-            ("a.trongo", r#"(include "b.trongo")"#),
-            ("b.trongo", "42"),
-        ],
+        &[("a.trongo", r#"(include "b.trongo")"#), ("b.trongo", "42")],
         2,
     );
-    assert_eq!(eval_source(r#"(include "a.trongo")"#, &mut ctx).unwrap(), json!(42));
+    assert_eq!(
+        eval_source(r#"(include "a.trongo")"#, &mut ctx).unwrap(),
+        json!(42)
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -543,7 +564,10 @@ fn done(p: Partial) -> Value {
 fn partial_when_with_known_condition() {
     let mut ctx = Context::new(EvalConfig::default());
     assert_eq!(done(pe("(when true 1 2)", &mut ctx).unwrap()), json!(2));
-    assert_eq!(done(pe("(when false (act))", &mut ctx).unwrap()), Value::Null);
+    assert_eq!(
+        done(pe("(when false (act))", &mut ctx).unwrap()),
+        Value::Null
+    );
 }
 
 #[test]
@@ -556,7 +580,10 @@ fn partial_when_with_suspended_condition_keeps_body() {
 #[test]
 fn partial_when_requires_a_condition() {
     let mut ctx = Context::new(EvalConfig::default());
-    assert!(matches!(pe("(when)", &mut ctx), Err(EvalError::InvalidForm(_))));
+    assert!(matches!(
+        pe("(when)", &mut ctx),
+        Err(EvalError::InvalidForm(_))
+    ));
 }
 
 #[test]

@@ -245,7 +245,10 @@ mod tests {
     fn escaped_close_inside_tag_body() {
         // `%%>` inside a tag is a literal `%>`, not the tag's end.
         let t = parse_template(r#"<%= "a%%>b" %>"#).unwrap();
-        assert_eq!(t.chunks, vec![TemplateChunk::Expr(Expr::String("a%>b".into()))]);
+        assert_eq!(
+            t.chunks,
+            vec![TemplateChunk::Expr(Expr::String("a%>b".into()))]
+        );
     }
 
     #[test]

@@ -117,7 +117,13 @@ mod tests {
 
     #[test]
     fn non_objects_are_not_functions() {
-        for v in [json!(null), json!(3), json!("f"), json!([FN_TAG]), json!({})] {
+        for v in [
+            json!(null),
+            json!(3),
+            json!("f"),
+            json!([FN_TAG]),
+            json!({}),
+        ] {
             assert!(!is_function(&v), "{:?}", v);
         }
     }

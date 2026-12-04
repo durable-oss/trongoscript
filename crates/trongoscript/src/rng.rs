@@ -335,7 +335,14 @@ mod tests {
 
     #[test]
     fn rng_names_are_recognized() {
-        for name in ["rand", "rand-int", "choose", "dice-roll", "shuffle", "set-seed"] {
+        for name in [
+            "rand",
+            "rand-int",
+            "choose",
+            "dice-roll",
+            "shuffle",
+            "set-seed",
+        ] {
             assert!(is_rng_name(name), "{} should be an rng name", name);
         }
         assert!(!is_rng_name("spintax"));
@@ -475,7 +482,10 @@ mod tests {
 
     #[test]
     fn choose_from_one_element_returns_it() {
-        assert_eq!(run(99, r#"(choose ["only"])"#).unwrap(), Value::from("only"));
+        assert_eq!(
+            run(99, r#"(choose ["only"])"#).unwrap(),
+            Value::from("only")
+        );
     }
 
     #[test]
